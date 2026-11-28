@@ -60,7 +60,7 @@ impl Language {
     }
 
     pub fn product_name(self) -> &'static str {
-        self.text("Muse连接器", "MuseLink", "MuseLink")
+        self.text("闪电云连接器", "ShandianLink", "ShandianLink")
     }
 }
 
@@ -138,7 +138,7 @@ impl RuntimeProfile {
             return Err("未知运行 profile".into());
         }
         let home = if development {
-            std::env::var_os("MUSE_CONNECTOR_DEV_HOME")
+            std::env::var_os("SHANDIANLINK_DEV_HOME")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| {
                     dirs::data_local_dir()
@@ -339,7 +339,7 @@ mod tests {
         assert!(reopened.start_minimized);
         assert_eq!(
             profile.window_title(reopened.language),
-            "MuseLink · Development"
+            "ShandianLink · Development"
         );
         state.language = Language::Japanese;
         profile.save_desktop(&state).unwrap();
@@ -347,7 +347,7 @@ mod tests {
         assert_eq!(reopened_ja.language, Language::Japanese);
         assert_eq!(
             profile.window_title(reopened_ja.language),
-            "MuseLink · 開発モード"
+            "ShandianLink · 開発モード"
         );
         assert!(!DesktopState::default().start_minimized);
         assert!(DesktopState::default().close_to_tray);

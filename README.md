@@ -1,29 +1,28 @@
 <p align="center">
-  <img src="assets/muselink-logo.png" alt="MuseLink 应用图标" width="128">
+  <img src="assets/shandianlink-logo.png" alt="ShandianLink 应用图标" width="128">
 </p>
 
-<h1 align="center">MuseLink · Muse连接器</h1>
+<h1 align="center">ShandianLink · 闪电云连接器</h1>
 
 <p align="center">
-  让 Muse 在 Windows、Linux 与 macOS 上搜索、读取、写入你授权的本机文件，并可在 Windows 上按需于写受限沙箱与本机审批保护下执行项目命令。
+  让 Muse 在 Windows 与 macOS 上搜索、读取、写入你授权的本机文件，并可在 Windows 上按需于写受限沙箱与本机审批保护下执行项目命令。
 </p>
 
 <p align="center">
   <a href="README.md">简体中文</a> · <a href="README.en.md">English</a> · <a href="README.ja.md">日本語</a> ·
-  <a href="https://github.com/Aenvo/MuseLink/releases/latest">下载最新版</a> ·
+  <a href="https://shandianyuncloud.top/download/shandianlink/">下载最新版</a> ·
   <a href="#使用指南">使用指南</a> · <a href="#从源码构建">源码构建</a> ·
   <a href="CHANGELOG.md">更新日志</a>
 </p>
 
 <p align="center">
   <img alt="Windows x64" src="https://img.shields.io/badge/Windows-x64-0078D4">
-  <img alt="Linux x64" src="https://img.shields.io/badge/Linux-x64-FCC624?logo=linux&amp;logoColor=black">
   <img alt="macOS Universal" src="https://img.shields.io/badge/macOS-Universal-181717?logo=apple&amp;logoColor=white">
   <img alt="Tauri 2" src="https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri&amp;logoColor=white">
   <a href="./LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-green"></a>
 </p>
 
-![Muse连接器概览页，显示连接状态、公网入口和文件访问趋势](assets/readme/zh-cn/overview.png)
+![闪电云连接器概览页，显示连接状态、公网入口和文件访问趋势](assets/readme/zh-cn/overview.png)
 
 ## 界面预览
 
@@ -46,7 +45,7 @@
   </tr>
 </table>
 
-截图来自 MuseLink 界面，目录、地址和访问统计均为演示数据。
+截图来自 ShandianLink 界面，目录、地址和访问统计均为演示数据。
 
 ## 功能概览
 
@@ -61,26 +60,24 @@
 
 ## 下载与安装
 
-在 [GitHub Releases](https://github.com/Aenvo/MuseLink/releases/latest) 选择 Windows x64、Linux x64 或 macOS（Apple Silicon & Intel 通用版）安装文件（Windows 版本需要 WebView2）。
+在[下载页](https://shandianyuncloud.top/download/shandianlink/)选择 Windows x64 或 macOS（Apple Silicon & Intel 通用版）安装文件（Windows 版本需要 WebView2）。
 
 | 版本 | 下载与启动 |
 | --- | --- |
-| Windows 免安装版 | 下载 `MuseLink-<version>-windows-x64-portable.zip`，完整解压后运行 `muse-connector.exe`（支持新版本提醒与一键跳转下载）。 |
-| Windows 安装版 | 下载 `MuseLink-<version>-windows-x64-setup.exe`，运行安装程序（支持在「关于 → 检查更新」应用内验签下载并自动重启升级）。 |
-| Linux AppImage | 下载 `MuseLink-<version>-linux-x64.AppImage`，赋予执行权限后直接运行（支持应用内验签下载并自动重启升级）。 |
-| Linux deb | 下载 `MuseLink-<version>-linux-x64.deb` 使用包管理器安装（支持新版本提醒、查看更新详情与跳转下载）。 |
-| macOS 安装镜像（通用版） | 下载 `MuseLink-<version>-macos-universal.dmg`，打开后将 `MuseLink.app` 拖入 `Applications`（支持 Apple Silicon 与 Intel，支持新版本提醒与跳转下载）。 |
-| macOS 便携包（通用版） | 下载 `MuseLink-<version>-macos-universal.app.zip`，解压后即可得到 `MuseLink.app`（免挂载镜像）。 |
+| Windows 免安装版 | 下载 `ShandianLink-<version>-windows-x64-portable.zip`，完整解压后运行 `shandianlink.exe`（支持新版本提醒与一键跳转下载）。 |
+| Windows 安装版 | 下载 `ShandianLink-<version>-windows-x64-setup.exe`，运行安装程序（支持在「关于 → 检查更新」应用内验签下载并自动重启升级）。 |
+| macOS 安装镜像（通用版） | 下载 `ShandianLink-<version>-macos-universal.dmg`，打开后将 `ShandianLink.app` 拖入 `Applications`（支持 Apple Silicon 与 Intel，支持新版本提醒与跳转下载）。 |
+| macOS 便携包（通用版） | 下载 `ShandianLink-<version>-macos-universal.app.zip`，解压后即可得到 `ShandianLink.app`（免挂载镜像）。 |
 
-可用同一 Release 中的 `SHA256SUMS.txt` 校验下载文件。MuseLink 主程序及安装包尚未进行商业代码签名，Windows 可能提示未知发布者。
+可用同一 Release 中的 `SHA256SUMS.txt` 校验下载文件。ShandianLink 主程序及安装包尚未进行商业代码签名，Windows 可能提示未知发布者。
 
 > **macOS 首次启动特别提示（重要）：** 由于 macOS 包尚未经过 Apple 开发者签名与公证（Notarization），从浏览器下载后首次打开会被系统 Gatekeeper 拦截。请按以下两步放行：
-> 1. 先双击尝试打开一次 `MuseLink.app`，被拦截后打开 **系统设置 → 隐私与安全性**，向下滚动到「安全性」区域点击 **仍要打开**；
+> 1. 先双击尝试打开一次 `ShandianLink.app`，被拦截后打开 **系统设置 → 隐私与安全性**，向下滚动到「安全性」区域点击 **仍要打开**；
 > 2. 若在 macOS Sequoia（15+）上仍提示「已损坏，无法打开」，在终端执行一次清除下载隔离属性命令后即可正常打开：
 >    ```bash
->    xattr -dr com.apple.quarantine /Applications/MuseLink.app
+>    xattr -dr com.apple.quarantine /Applications/ShandianLink.app
 >    ```
-> （如更偏好完全本地编译，也可参考下方 [从源码构建 → macOS](#macos)；Linux 同样支持 [从源码构建 → Linux](#linux)。）
+> （如更偏好完全本地编译，也可参考下方 [从源码构建 → macOS](#macos)。）
 
 ## 使用指南
 
@@ -128,31 +125,7 @@ cargo test --manifest-path muse-connector/src-tauri/Cargo.toml --locked
 pnpm -C muse-connector tauri build --bundles nsis
 ```
 
-安装包输出在 `muse-connector/src-tauri/target/release/bundle/nsis/`。如未配置更新签名私钥 `TAURI_SIGNING_PRIVATE_KEY`，本地构建未签名安装包请附加 `--config '{\"bundle\":{\"createUpdaterArtifacts\":false}}'`；如只需 EXE，运行 `pnpm -C muse-connector tauri build --no-bundle`，输出为 `muse-connector/src-tauri/target/release/muse-connector.exe`。
-
-### Linux
-
-需要 Rust 工具链、Node.js 22.12 或更新版本、pnpm，以及系统依赖包：`build-essential`、`pkg-config`、`libwebkit2gtk-4.1-dev`、`libgtk-3-dev`、`libayatana-appindicator3-dev`、`librsvg2-dev`、`libsoup-3.0-dev`、`libxdo-dev`、`libssl-dev`。在 Debian/Ubuntu 上可执行：
-
-```bash
-sudo apt install build-essential pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev \
-  libayatana-appindicator3-dev librsvg2-dev libsoup-3.0-dev libxdo-dev libssl-dev
-```
-
-在仓库根目录运行：
-
-```bash
-pnpm -C muse-connector install --frozen-lockfile
-pnpm -C muse-connector build
-cargo test --manifest-path muse-connector/src-tauri/Cargo.toml --locked
-pnpm -C muse-connector tauri build --no-bundle
-```
-
-发布二进制位于 `muse-connector/src-tauri/target/release/muse-connector`。本地界面开发同样使用 `pnpm -C muse-connector tauri dev`（与 Windows 相同的隔离配置）。
-
-**配置：** 在 Linux 上安装 Tailscale 后，需执行一次 `sudo tailscale set --operator=$USER`，否则应用无法配置 Funnel（serve 配置会被拒绝）。
-
-**限制：** 沙箱命令执行（`exec`）目前仅支持 Windows；在 Linux 上保持关闭并以失败收口。
+安装包输出在 `muse-connector/src-tauri/target/release/bundle/nsis/`。如未配置更新签名私钥 `TAURI_SIGNING_PRIVATE_KEY`，本地构建未签名安装包请附加 `--config '{\"bundle\":{\"createUpdaterArtifacts\":false}}'`；如只需 EXE，运行 `pnpm -C muse-connector tauri build --no-bundle`，输出为 `muse-connector/src-tauri/target/release/shandianlink.exe`。
 
 ### macOS
 
@@ -165,9 +138,9 @@ cargo test --manifest-path muse-connector/src-tauri/Cargo.toml --locked
 pnpm -C muse-connector tauri build --bundles app --config '{"bundle":{"createUpdaterArtifacts":false}}'
 ```
 
-应用包输出在 `muse-connector/src-tauri/target/release/bundle/macos/`。如只需二进制，运行 `pnpm -C muse-connector tauri build --no-bundle`，输出为 `muse-connector/src-tauri/target/release/muse-connector`。本地界面开发同样使用 `pnpm -C muse-connector tauri dev`（与 Windows 相同的隔离配置）。
+应用包输出在 `muse-connector/src-tauri/target/release/bundle/macos/`。如只需二进制，运行 `pnpm -C muse-connector tauri build --no-bundle`，输出为 `muse-connector/src-tauri/target/release/shandianlink`。本地界面开发同样使用 `pnpm -C muse-connector tauri dev`（与 Windows 相同的隔离配置）。
 
-**配置：** 从官网或 Mac App Store 安装 Tailscale 应用并登录即可；应用会自动发现应用包内的命令行工具（`/Applications/Tailscale.app/Contents/MacOS/Tailscale`），Homebrew 安装的 `tailscale` / `cloudflared`（`/opt/homebrew/bin`）同样会被发现。使用「管理本机磁盘（整机授权）」访问桌面、文稿或下载等受保护目录时，请在系统弹窗中点击允许，或在「系统设置 → 隐私与安全性」为 `MuseLink` 授予对应权限或「完全磁盘访问权限」。
+**配置：** 从官网或 Mac App Store 安装 Tailscale 应用并登录即可；应用会自动发现应用包内的命令行工具（`/Applications/Tailscale.app/Contents/MacOS/Tailscale`），Homebrew 安装的 `tailscale` / `cloudflared`（`/opt/homebrew/bin`）同样会被发现。使用「管理本机磁盘（整机授权）」访问桌面、文稿或下载等受保护目录时，请在系统弹窗中点击允许，或在「系统设置 → 隐私与安全性」为 `ShandianLink` 授予对应权限或「完全磁盘访问权限」。
 
 **限制：** 沙箱命令执行（`exec`）目前仅支持 Windows；在 macOS 上保持关闭并以失败收口。macOS 构建目前未签名、未公证，仅供本地从源码构建运行；从浏览器下载的应用包可能会被 Gatekeeper 拦截。
 

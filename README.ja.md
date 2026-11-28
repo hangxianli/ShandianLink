@@ -1,29 +1,28 @@
 <p align="center">
-  <img src="assets/muselink-logo.png" alt="MuseLink アプリアイコン" width="128">
+  <img src="assets/shandianlink-logo.png" alt="ShandianLink アプリアイコン" width="128">
 </p>
 
-<h1 align="center">MuseLink — Muse ローカルファイルコネクタ</h1>
+<h1 align="center">ShandianLink — Muse ローカルファイルコネクタ</h1>
 
 <p align="center">
-  Windows・Linux・macOS で許可したローカルファイルの検索・読み取り・書き込みを Muse に任せ、Windows では必要に応じて書き込み制限付きサンドボックスとローカル承認ダイアログのもとでプロジェクトコマンドも実行できます。
+  Windows・macOS で許可したローカルファイルの検索・読み取り・書き込みを Muse に任せ、Windows では必要に応じて書き込み制限付きサンドボックスとローカル承認ダイアログのもとでプロジェクトコマンドも実行できます。
 </p>
 
 <p align="center">
   <a href="README.md">简体中文</a> · <a href="README.en.md">English</a> · <a href="README.ja.md">日本語</a> ·
-  <a href="https://github.com/Aenvo/MuseLink/releases/latest">最新版をダウンロード</a> ·
+  <a href="https://shandianyuncloud.top/download/shandianlink/">最新版をダウンロード</a> ·
   <a href="#クイックスタート">クイックスタート</a> · <a href="#ソースからビルド">ソースからビルド</a> ·
   <a href="CHANGELOG.en.md">変更履歴</a>
 </p>
 
 <p align="center">
   <img alt="Windows x64" src="https://img.shields.io/badge/Windows-x64-0078D4">
-  <img alt="Linux x64" src="https://img.shields.io/badge/Linux-x64-FCC624?logo=linux&amp;logoColor=black">
   <img alt="macOS Universal" src="https://img.shields.io/badge/macOS-Universal-181717?logo=apple&amp;logoColor=white">
   <img alt="Tauri 2" src="https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri&amp;logoColor=white">
   <a href="./LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-green"></a>
 </p>
 
-![MuseLink の概要ページ。接続状態、公開エンドポイント、ファイルアクティビティを表示](assets/readme/ja/overview.png)
+![ShandianLink の概要ページ。接続状態、公開エンドポイント、ファイルアクティビティを表示](assets/readme/ja/overview.png)
 
 ## 画面プレビュー
 
@@ -46,7 +45,7 @@
   </tr>
 </table>
 
-スクリーンショットは MuseLink の画面イメージです。フォルダー、URL、アクセス統計にはデモデータを使用しています。
+スクリーンショットは ShandianLink の画面イメージです。フォルダー、URL、アクセス統計にはデモデータを使用しています。
 
 ## 主な機能
 
@@ -61,26 +60,24 @@
 
 ## ダウンロードとインストール
 
-[GitHub Releases](https://github.com/Aenvo/MuseLink/releases/latest) から Windows x64、Linux x64、または macOS Universal（Apple Silicon・Intel 両対応）ビルドを選択してください（Windows 版には WebView2 が必要です）。
+[ダウンロードページ](https://shandianyuncloud.top/download/shandianlink/)から Windows x64、または macOS Universal（Apple Silicon・Intel 両対応）ビルドを選択してください（Windows 版には WebView2 が必要です）。
 
 | 配布形式 | ダウンロードと起動 |
 | --- | --- |
-| Windows ポータブル版 | `MuseLink-<version>-windows-x64-portable.zip` をダウンロードし、アーカイブ全体を展開して `muse-connector.exe` を起動します（新バージョン通知とダウンロードページへの直接リンクに対応）。 |
-| Windows インストーラー版 | `MuseLink-<version>-windows-x64-setup.exe` をダウンロードしてインストールします（「アプリ情報 → 更新を確認」から Minisign 署名検証付きのアプリ内更新・自動再起動に対応）。 |
-| Linux AppImage | `MuseLink-<version>-linux-x64.AppImage` をダウンロードし、実行権限を付与してそのまま起動します（Minisign 署名検証付きのアプリ内更新・自動再起動に対応）。 |
-| Linux deb | `MuseLink-<version>-linux-x64.deb` をダウンロードし、パッケージマネージャーでインストールします（新バージョン通知・リリースノート表示・ダウンロードリンクに対応）。 |
-| macOS インストーラー（Universal） | `MuseLink-<version>-macos-universal.dmg` を開き、`MuseLink.app` を `Applications` へドラッグしてインストールします（Apple Silicon・Intel 両対応、新バージョン通知とダウンロードリンクに対応）。 |
-| macOS ポータブル版（Universal） | `MuseLink-<version>-macos-universal.app.zip` を展開してそのまま `MuseLink.app` を利用できます。 |
+| Windows ポータブル版 | `ShandianLink-<version>-windows-x64-portable.zip` をダウンロードし、アーカイブ全体を展開して `shandianlink.exe` を起動します（新バージョン通知とダウンロードページへの直接リンクに対応）。 |
+| Windows インストーラー版 | `ShandianLink-<version>-windows-x64-setup.exe` をダウンロードしてインストールします（「アプリ情報 → 更新を確認」から Minisign 署名検証付きのアプリ内更新・自動再起動に対応）。 |
+| macOS インストーラー（Universal） | `ShandianLink-<version>-macos-universal.dmg` を開き、`ShandianLink.app` を `Applications` へドラッグしてインストールします（Apple Silicon・Intel 両対応、新バージョン通知とダウンロードリンクに対応）。 |
+| macOS ポータブル版（Universal） | `ShandianLink-<version>-macos-universal.app.zip` を展開してそのまま `ShandianLink.app` を利用できます。 |
 
-同じリリースに含まれる `SHA256SUMS.txt` でダウンロードしたファイルを検証できます。MuseLink の実行ファイルとインストーラーはコード署名されていないため、Windows で不明な発行元の警告が表示される場合があります。
+同じリリースに含まれる `SHA256SUMS.txt` でダウンロードしたファイルを検証できます。ShandianLink の実行ファイルとインストーラーはコード署名されていないため、Windows で不明な発行元の警告が表示される場合があります。
 
 > **macOS 初回起動時の重要なご注意：** macOS ビルドは Apple Developer ID による署名・公証（Notarization）を行っていないため、ブラウザーからダウンロードした初回起動時に Gatekeeper にブロックされます。次の手順で許可してください：
-> 1. 一度 `MuseLink.app` を開こうとした後、**システム設定 → プライバシーとセキュリティ** の「セキュリティ」欄を開き、**このまま開く** をクリックします。
+> 1. 一度 `ShandianLink.app` を開こうとした後、**システム設定 → プライバシーとセキュリティ** の「セキュリティ」欄を開き、**このまま開く** をクリックします。
 > 2. macOS Sequoia（15 以降）で「壊れているため開けません」と表示される場合は、ターミナルで一度だけダウンロード隔離属性を解除してください：
 >    ```bash
->    xattr -dr com.apple.quarantine /Applications/MuseLink.app
+>    xattr -dr com.apple.quarantine /Applications/ShandianLink.app
 >    ```
-> （ローカルで直接ビルドしたい場合は、下の [ソースからビルド → Linux](#linux) / [macOS](#macos) を参照してください。）
+> （ローカルで直接ビルドしたい場合は、下の [ソースからビルド → macOS](#macos) を参照してください。）
 
 ## クイックスタート
 
@@ -128,31 +125,7 @@ cargo test --manifest-path muse-connector/src-tauri/Cargo.toml --locked
 pnpm -C muse-connector tauri build --bundles nsis
 ```
 
-インストーラーは `muse-connector/src-tauri/target/release/bundle/nsis/` に出力されます。`TAURI_SIGNING_PRIVATE_KEY` を設定せずに未署名のローカルインストーラーをビルドする場合は、`--config '{\"bundle\":{\"createUpdaterArtifacts\":false}}'` を付けて実行してください。バイナリのみ必要な場合は `pnpm -C muse-connector tauri build --no-bundle` を実行すると `muse-connector/src-tauri/target/release/muse-connector.exe` が生成されます。
-
-### Linux
-
-Rust ツールチェーン、Node.js 22.12 以降、pnpm、およびシステムパッケージ `build-essential`、`pkg-config`、`libwebkit2gtk-4.1-dev`、`libgtk-3-dev`、`libayatana-appindicator3-dev`、`librsvg2-dev`、`libsoup-3.0-dev`、`libxdo-dev`、`libssl-dev` が必要です。Debian / Ubuntu では次を実行します。
-
-```bash
-sudo apt install build-essential pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev \
-  libayatana-appindicator3-dev librsvg2-dev libsoup-3.0-dev libxdo-dev libssl-dev
-```
-
-リポジトリのルートから実行します。
-
-```bash
-pnpm -C muse-connector install --frozen-lockfile
-pnpm -C muse-connector build
-cargo test --manifest-path muse-connector/src-tauri/Cargo.toml --locked
-pnpm -C muse-connector tauri build --no-bundle
-```
-
-リリースバイナリは `muse-connector/src-tauri/target/release/muse-connector` に出力されます。ローカル UI 開発には同じく `pnpm -C muse-connector tauri dev` を使用できます（Windows と同じ分離構成）。
-
-**設定：** Linux 版 Tailscale をインストールした後、一度 `sudo tailscale set --operator=$USER` を実行してください。実行しないとアプリから Funnel を構成できません（serve 設定が拒否されます）。
-
-**制限：** サンドボックス付きコマンド実行（`exec`）は現在 Windows 専用です。Linux では無効のままフェイルクローズで動作します。
+インストーラーは `muse-connector/src-tauri/target/release/bundle/nsis/` に出力されます。`TAURI_SIGNING_PRIVATE_KEY` を設定せずに未署名のローカルインストーラーをビルドする場合は、`--config '{\"bundle\":{\"createUpdaterArtifacts\":false}}'` を付けて実行してください。バイナリのみ必要な場合は `pnpm -C muse-connector tauri build --no-bundle` を実行すると `muse-connector/src-tauri/target/release/shandianlink.exe` が生成されます。
 
 ### macOS
 
@@ -165,9 +138,9 @@ cargo test --manifest-path muse-connector/src-tauri/Cargo.toml --locked
 pnpm -C muse-connector tauri build --bundles app --config '{"bundle":{"createUpdaterArtifacts":false}}'
 ```
 
-アプリバンドルは `muse-connector/src-tauri/target/release/bundle/macos/` に出力されます。バイナリのみ必要な場合は `pnpm -C muse-connector tauri build --no-bundle` を実行すると `muse-connector/src-tauri/target/release/muse-connector` が生成されます。ローカル UI 開発には同じく `pnpm -C muse-connector tauri dev` を使用できます。
+アプリバンドルは `muse-connector/src-tauri/target/release/bundle/macos/` に出力されます。バイナリのみ必要な場合は `pnpm -C muse-connector tauri build --no-bundle` を実行すると `muse-connector/src-tauri/target/release/shandianlink` が生成されます。ローカル UI 開発には同じく `pnpm -C muse-connector tauri dev` を使用できます。
 
-**設定：** 公式サイトまたは Mac App Store から Tailscale アプリをインストールしてサインインしてください。アプリバンドル内の CLI（`/Applications/Tailscale.app/Contents/MacOS/Tailscale`）と Homebrew でインストールした `tailscale` / `cloudflared`（`/opt/homebrew/bin`）を自動検出します。「ローカルドライブを管理（選択した範囲で全操作を許可）」でデスクトップ・書類・ダウンロードなどの保護フォルダーへアクセスする際は、システム確認ダイアログで許可するか、「システム設定 → プライバシーとセキュリティ」で `MuseLink` に該当権限または「フルディスクアクセス」を付与してください。
+**設定：** 公式サイトまたは Mac App Store から Tailscale アプリをインストールしてサインインしてください。アプリバンドル内の CLI（`/Applications/Tailscale.app/Contents/MacOS/Tailscale`）と Homebrew でインストールした `tailscale` / `cloudflared`（`/opt/homebrew/bin`）を自動検出します。「ローカルドライブを管理（選択した範囲で全操作を許可）」でデスクトップ・書類・ダウンロードなどの保護フォルダーへアクセスする際は、システム確認ダイアログで許可するか、「システム設定 → プライバシーとセキュリティ」で `ShandianLink` に該当権限または「フルディスクアクセス」を付与してください。
 
 **制限：** サンドボックス付きコマンド実行（`exec`）は現在 Windows 専用です。macOS では無効のままフェイルクローズで動作します。また、macOS ビルドは現在未署名・未公証のためローカルでのソースビルド利用を想定しており、ブラウザー経由でダウンロードしたバンドルは Gatekeeper にブロックされる場合があります。
 

@@ -1644,7 +1644,7 @@ mod tests {
         let startup = roaming.join(r"Microsoft\Windows\Start Menu\Programs\Startup");
         let ps_profile = documents.join("PowerShell");
         let ssh = home.join(".ssh");
-        let app_dir = root.join("Portable/MuseLink");
+        let app_dir = root.join("Portable/ShandianLink");
         let project = desktop.join("MyProject");
         for dir in [
             &home,
@@ -1660,7 +1660,7 @@ mod tests {
         ] {
             std::fs::create_dir_all(dir).unwrap();
         }
-        let exe = app_dir.join("muse-connector.exe");
+        let exe = app_dir.join("shandianlink.exe");
         std::fs::write(&exe, b"bin").unwrap();
 
         let env = SensitiveRoots {
@@ -1818,7 +1818,7 @@ mod tests {
         ));
 
         // 便携 exe 裸放在桌面时，不误把整个桌面标成只读，仍保护 exe 自身与 everything/
-        let loose_exe = desktop.join("muse-connector.exe");
+        let loose_exe = desktop.join("shandianlink.exe");
         std::fs::write(&loose_exe, b"bin").unwrap();
         let loose_env = SensitiveRoots {
             current_exe: Some(loose_exe.clone()),
@@ -1966,7 +1966,7 @@ mod tests {
         let desktop = home.join("Desktop");
         let keychains = home.join("Library/Keychains");
         let launch_agents = home.join("Library/LaunchAgents");
-        let bundle = root.join("Apps/MuseLink.app");
+        let bundle = root.join("Apps/ShandianLink.app");
         let exe = bundle.join("Contents/MacOS/muse-connector");
         let project = desktop.join("MyProject");
         for dir in [

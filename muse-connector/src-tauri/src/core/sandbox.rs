@@ -49,7 +49,7 @@ use windows_sys::Win32::System::Threading::{
 
 use super::job::{ChildJob, JobLimits};
 
-/// MuseLink 专用合成限制 SID 域前缀：每个工作目录通过 SHA-256 派生唯一 SID，
+/// ShandianLink 专用合成限制 SID 域前缀：每个工作目录通过 SHA-256 派生唯一 SID，
 /// 彻底隔离不同项目与父子目录之间的写权限（即便父目录或兄弟项目曾运行过沙箱命令也互不可写）。
 const SANDBOX_DOMAIN_PREFIX: u32 = 3_892_149_017;
 /// Windows 内置 RESTRICTED SID 与 World/Everyone SID：用于通过系统 DLL、控制台与运行时早期初始化，
@@ -157,7 +157,7 @@ fn workspace_sid_string(path: &Path) -> String {
         .trim_end_matches(['\\', '/'])
         .to_ascii_lowercase();
     let mut input = Vec::with_capacity(32 + normalized.len());
-    input.extend_from_slice(b"muselink-sandbox-ws-v2:");
+    input.extend_from_slice(b"shandianlink-sandbox-ws-v2:");
     input.extend_from_slice(normalized.as_bytes());
     let digest = sha256(&input);
     let a = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
@@ -377,7 +377,7 @@ fn create_write_restricted_token(sid: PSID) -> io::Result<OwnedHandle> {
 
     // 参考 OpenAI Codex Windows 写受限沙箱配方：
     // 保留 RESTRICTED (S-1-5-12)、Everyone (S-1-1-0) 与当前会话 Logon SID 以通过 Windows
-    // DLL/控制台/运行时初始化，并叠加 MuseLink 专用合成 SID（仅授予目标工作区与隔离临时目录写权限）。
+    // DLL/控制台/运行时初始化，并叠加 ShandianLink 专用合成 SID（仅授予目标工作区与隔离临时目录写权限）。
     let restricted_code_sid = LocalSid::restricted()?;
     let world_sid = LocalSid::world()?;
     let (logon_buf, logon_sid) = read_logon_sid(current.as_raw_handle());
@@ -887,7 +887,7 @@ fn build_clean_env(temp_dir: &Path) -> Vec<u16> {
     let mut vars: BTreeMap<String, (OsString, OsString)> = BTreeMap::new();
     for (k, v) in std::env::vars_os() {
         let upper = k.to_string_lossy().to_ascii_uppercase();
-        if upper.starts_with("MUSE_CONNECTOR_")
+        if upper.starts_with("SHANDIANLINK_")
             || upper.starts_with("MUSE_LINK_")
             || upper.contains("AGENT_TOKEN")
         {

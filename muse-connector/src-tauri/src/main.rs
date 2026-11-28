@@ -2,5 +2,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    muse_connector_lib::run()
+    shandianlink_lib::run()
 }

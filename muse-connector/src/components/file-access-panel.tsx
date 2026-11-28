@@ -207,7 +207,7 @@ function AccessEditor({ bridge, saved, initialRoots, platform, guided, onSaved }
           {showDisks && platform === "macos" ? (
             <div className="flex flex-col gap-2">
               <p className="text-caption text-muted-foreground">
-                {t("在 macOS 上访问桌面、文稿或下载等目录时，请在系统弹窗中允许访问，或在「系统设置 → 隐私与安全性」为 MuseLink 开启对应权限或「完全磁盘访问权限」。")}
+                {t("在 macOS 上访问桌面、文稿或下载等目录时，请在系统弹窗中允许访问，或在「系统设置 → 隐私与安全性」为 ShandianLink 开启对应权限或「完全磁盘访问权限」。")}
               </p>
               <Button
                 type="button"

@@ -2,7 +2,9 @@
 
 [简体中文](CHANGELOG.md) · [English](CHANGELOG.en.md) · [Back to README](README.en.md)
 
-This changelog tracks feature updates, security hardening, and bug fixes for MuseLink, kept in sync with repository pushes and releases.
+This changelog tracks feature updates, security hardening, and bug fixes for ShandianLink, kept in sync with repository pushes and releases.
+
+> Starting from v0.3.1, this project is renamed from MuseLink to ShandianLink (闪电云连接器) and maintained by hangxianli. Linux builds are no longer provided; only Windows and macOS are supported. The auto-update source is now our own server.
 
 ## [Unreleased]
 
@@ -10,6 +12,11 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
 - **Expanded default read protection**: `.npmrc` and `.pypirc` are promoted from write-only protection to full protection (read / search / write). Added default protection for `.docker`, `.kube`, `.azure`, gcloud credential directories, and per-platform browser credential stores (Windows: Chrome / Edge `User Data` and Firefox `Profiles`; macOS: Chrome / Edge / Firefox under Application Support alongside existing `~/Library/Keychains` protection; Linux: `google-chrome` / `chromium` / `microsoft-edge` and `.mozilla/firefox`), so tokens and login data cannot be read even under disk-wide or home-folder grants.
 
 ## [v0.3.1] - 2026-11-27
+
+### Rename & Release Changes
+- **Renamed to ShandianLink (闪电云连接器)**: app name, app identifier, installer names, and docs are all rebranded; all icons are replaced with the ShandianLink style.
+- **Auto-update now uses our own server**: the update manifest and installers are served from `https://shandianyuncloud.top/download/shandianlink/`, with a new signing key.
+- **Linux builds discontinued**: from this release on, only Windows and macOS packages are published; the download page is grouped by platform.
 
 ### Fixes & Cross-Platform Adaptation
 - **Fixed "Copy dedicated token" always failing on macOS / Linux and transiently failing on Windows**:
@@ -29,8 +36,8 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
   - **Check & restart-to-update (Windows installer & Linux AppImage)**: Adds silent startup update checks and a manual **Check for updates** button on the **About** page backed by static GitHub Releases `latest.json` manifests and a compile-time pinned Minisign public key (avoiding anonymous REST API rate limits). New versions surface in a dismissible bottom-right card; downloads display a live green progress bar while keeping active connections uninterrupted; installing cleanly stops services (including managed `Everything.exe` on Windows) and restarts into the new build automatically. Portable Windows builds, Linux `.deb`, and macOS/source builds check the same static `latest.json` via SemVer so they still receive update alerts, release notes, and direct download links.
   - **In-app synced changelog & release notes modals**: Updates **About** actions to ghost-style **Changelog**, **GitHub**, and **Check for updates**. Both **Changelog** and **Release notes** open in-app modals that follow the UI language (Japanese falls back to the English changelog), hide `[Unreleased]` and header chrome, render instantly from the bundled copy, silently sync from GitHub (with `latest.json` notes fallback), and include a header link icon to GitHub.
   - **Cross-platform automated release workflow**: Adds `.github/workflows/release.yml` and `generate-updater-manifest.ps1` to run tests and build signed Windows (portable ZIP + NSIS), signed Linux (Ubuntu 22.04 AppImage + `.deb`), and macOS Universal (`.dmg` + `.app.zip`) packages in parallel on `v*` tags, assembling the updater `latest.json` and full `SHA256SUMS.txt` onto a draft GitHub Release.
-- **Linux support**: MuseLink now builds and runs on Linux, covering the file API (list / read / write / mkdir) and Tailscale / Cloudflare tunnel setup. Sandboxed command execution remains Windows-only.
-- **macOS support**: MuseLink now builds and runs on macOS (Apple Silicon & Intel), covering the file API (list / read / write / mkdir) and Tailscale / Cloudflare tunnel setup (discovers the Tailscale app bundle and Homebrew installs), with prebuilt Universal `.dmg` and `.app.zip` packages. Sandboxed command execution remains Windows-only; macOS packages are ad-hoc signed and not notarized (allow under **System Settings → Privacy & Security** on first launch).
+- **Linux support**: ShandianLink now builds and runs on Linux, covering the file API (list / read / write / mkdir) and Tailscale / Cloudflare tunnel setup. Sandboxed command execution remains Windows-only.
+- **macOS support**: ShandianLink now builds and runs on macOS (Apple Silicon & Intel), covering the file API (list / read / write / mkdir) and Tailscale / Cloudflare tunnel setup (discovers the Tailscale app bundle and Homebrew installs), with prebuilt Universal `.dmg` and `.app.zip` packages. Sandboxed command execution remains Windows-only; macOS packages are ad-hoc signed and not notarized (allow under **System Settings → Privacy & Security** on first launch).
 - **Japanese localization**: Added a Japanese (`ja`) locale covering the full UI (including updater and changelog modals), system tray, and Muse setup instructions, selectable under **Settings → General**, along with a Japanese README and preview screenshots.
 
 ## [v0.2.2] - 2026-11-27
@@ -52,7 +59,7 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
   - **Streamlined Logs page**: Promoted the time-window filter to the primary single-row filter bar alongside result, scope, and icon search input, with a single **Pause sync / Resume sync** action button.
   - **Settings reorganized into General & Data**: Consolidated local data folder, local file index (status, disk usage, clear/rebuild, open index folder), log data (disk usage, clear logs, filterable export, open folder), and local token (revoke, rotate, open folder) under **Data**.
   - **Improved startup & tray behavior**: Autostart is off by default and launches silently to the tray via `--autostart` when enabled; manual launches always open the main window; replaced the startup-minimized toggle with **Minimize to tray on close** (enabled by default; disabling it lets closing the window exit cleanly).
-- **Removed Cloudflare quick tunnel**: Removed the `trycloudflare.com` quick tunnel option from both UI and Rust backend after confirming it is unreliable with Muse; MuseLink now focuses on Tailscale Funnel and Cloudflare named tunnels (with automatic fallback to Tailscale Funnel when loading legacy `cloudflare_quick` configs).
+- **Removed Cloudflare quick tunnel**: Removed the `trycloudflare.com` quick tunnel option from both UI and Rust backend after confirming it is unreliable with Muse; ShandianLink now focuses on Tailscale Funnel and Cloudflare named tunnels (with automatic fallback to Tailscale Funnel when loading legacy `cloudflare_quick` configs).
 - **Real-time long-polling for command approvals and execution status**: `GET /agent/v1/exec/{job_id}` now supports an optional `?wait_ms=` query parameter (defaults to `0` for full compatibility, capped at `25000` ms, recommended `20000` ms). Waiting runs asynchronously without holding request slots or access locks, waking immediately when you click **Allow** or **Deny**, when approval expires, or when the job finishes—no need to reply in chat after approving on Windows.
 - **Updated Muse connection instructions (Prompt)**: Updated both English and Chinese connector instructions so Muse keeps polling `GET /agent/v1/exec/<job_id>?wait_ms=20000` continuously until a terminal state instead of stopping for a manual reply, with clear handling for `expired` / `denied` and bounded polling caps (existing users can re-copy and send the updated instructions to Muse).
 - **Prevent stale clicks at approval expiry**: Disables approval dialog buttons once the countdown reaches 0 seconds.

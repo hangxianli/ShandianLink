@@ -6,7 +6,7 @@ import { toast } from "sonner";
 import { useLanguage } from "@/lib/i18n";
 import type { Snapshot } from "@/lib/use-bridge";
 
-export const RELEASES_URL = "https://github.com/Aenvo/MuseLink/releases/latest";
+export const RELEASES_URL = "https://shandianyuncloud.top/download/shandianlink/";
 
 export interface UpdateCheckResult {
   configured: boolean;

@@ -1,4 +1,4 @@
-//! Muse 连接器桌面壳：所有生命周期操作委托给同一服务监督层。
+//! 闪电云连接器桌面壳：所有生命周期操作委托给同一服务监督层。
 pub mod capabilities;
 mod clipboard;
 pub mod core;
@@ -342,7 +342,7 @@ async fn export_logs(
         .take(96)
         .collect();
     let file_name = if clean_name.is_empty() {
-        format!("muselink-logs.{ext}")
+        format!("shandianlink-logs.{ext}")
     } else if clean_name
         .to_ascii_lowercase()
         .ends_with(&format!(".{ext}"))
@@ -672,7 +672,7 @@ pub fn run() {
             ".development"
         };
         context.config_mut().identifier.push_str(suffix);
-        if profile.onboarding_qa && std::env::var_os("MUSE_CONNECTOR_DEV_HOME").is_some() {
+        if profile.onboarding_qa && std::env::var_os("SHANDIANLINK_DEV_HOME").is_some() {
             context
                 .config_mut()
                 .identifier

@@ -1880,7 +1880,7 @@ fn file_error(
         handle::Error::NotDirectory => (400, "not a directory".to_owned()),
         handle::Error::Io(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
             #[cfg(target_os = "macos")]
-            let message = "macOS denied access to this location; allow MuseLink in System Settings -> Privacy & Security (Files & Folders or Full Disk Access)".to_owned();
+            let message = "macOS denied access to this location; allow ShandianLink in System Settings -> Privacy & Security (Files & Folders or Full Disk Access)".to_owned();
             #[cfg(not(target_os = "macos"))]
             let message = format!("operating system denied access: {error}");
             (403, message)
@@ -2646,7 +2646,7 @@ mod tests {
     }
 
     /// 符号链接需要 SeCreateSymbolicLinkPrivilege（管理员或开发者模式）。
-    /// 缺权限时本机标为未覆盖；设置 `MUSE_CONNECTOR_REQUIRE_SYMLINK_TESTS=1` 时改为失败，
+    /// 缺权限时本机标为未覆盖；设置 `SHANDIANLINK_REQUIRE_SYMLINK_TESTS=1` 时改为失败，
     /// 供 CI 断言该用例确实执行，避免把跳过当成通过。
     #[cfg(windows)]
     #[tokio::test]
@@ -2660,7 +2660,7 @@ mod tests {
                 "符号链接创建失败且不是权限原因，不能将攻击矩阵判为通过: {error:?}"
             );
             assert!(
-                std::env::var_os("MUSE_CONNECTOR_REQUIRE_SYMLINK_TESTS").is_none(),
+                std::env::var_os("SHANDIANLINK_REQUIRE_SYMLINK_TESTS").is_none(),
                 "当前环境缺少创建符号链接的权限，symlink_escape 未覆盖: {error:?}"
             );
             eprintln!("symlink_escape 未覆盖：环境不允许创建符号链接（{error:?}）");
@@ -2675,12 +2675,12 @@ mod tests {
     #[tokio::test]
     async fn write_read_roundtrip_text() {
         let e = setup(false, default_opts());
-        let body = json!({"root":"r","path":"notes/todo.txt","content":"你好，MuseLink\nline 2"})
+        let body = json!({"root":"r","path":"notes/todo.txt","content":"你好，ShandianLink\nline 2"})
             .to_string();
         let (c, v, _) = call(&e.app, "POST", "/api/write", Some(&e.token), &body).await;
         assert_eq!(c, 200);
         assert_eq!(v["ok"], true);
-        assert_eq!(v["bytes"], json!("你好，MuseLink\nline 2".len() as u64));
+        assert_eq!(v["bytes"], json!("你好，ShandianLink\nline 2".len() as u64));
         // 磁盘真实存在且父目录自动创建
         assert!(e.root.join("notes").join("todo.txt").exists());
         // 读回
@@ -2694,7 +2694,7 @@ mod tests {
         .await;
         assert_eq!(c, 200);
         assert_eq!(v["encoding"], "text");
-        assert_eq!(v["content"], "你好，MuseLink\nline 2");
+        assert_eq!(v["content"], "你好，ShandianLink\nline 2");
         // 覆盖写
         let body = json!({"root":"r","path":"notes/todo.txt","content":"replaced"}).to_string();
         let (c, _, _) = call(&e.app, "POST", "/api/write", Some(&e.token), &body).await;

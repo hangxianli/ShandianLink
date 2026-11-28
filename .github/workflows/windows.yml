@@ -24,7 +24,7 @@ jobs:
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: "1"
       # 让 symlink_escape 在 CI 上必须真实执行，而不是因缺权限被跳过。
-      MUSE_CONNECTOR_REQUIRE_SYMLINK_TESTS: "1"
+      SHANDIANLINK_REQUIRE_SYMLINK_TESTS: "1"
     steps:
       - name: Check out repository
         uses: actions/checkout@v4

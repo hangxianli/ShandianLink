@@ -22,15 +22,15 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_updater::{Error as UpdaterError, Update, UpdaterExt};
 
-pub const RELEASES_PAGE_URL: &str = "https://github.com/Aenvo/MuseLink/releases/latest";
+pub const RELEASES_PAGE_URL: &str = "https://shandianyuncloud.top/download/shandianlink/";
 const DEFAULT_MANIFEST_URL: &str =
-    "https://github.com/Aenvo/MuseLink/releases/latest/download/latest.json";
+    "https://shandianyuncloud.top/download/shandianlink/latest.json";
 const CHANGELOG_RAW_ZH_URL: &str =
-    "https://raw.githubusercontent.com/Aenvo/MuseLink/main/CHANGELOG.md";
+    "https://raw.githubusercontent.com/hangxianli/ShandianLink/main/CHANGELOG.md";
 const CHANGELOG_RAW_EN_URL: &str =
-    "https://raw.githubusercontent.com/Aenvo/MuseLink/main/CHANGELOG.en.md";
-const CHANGELOG_WEB_ZH_URL: &str = "https://github.com/Aenvo/MuseLink/blob/main/CHANGELOG.md";
-const CHANGELOG_WEB_EN_URL: &str = "https://github.com/Aenvo/MuseLink/blob/main/CHANGELOG.en.md";
+    "https://raw.githubusercontent.com/hangxianli/ShandianLink/main/CHANGELOG.en.md";
+const CHANGELOG_WEB_ZH_URL: &str = "https://github.com/hangxianli/ShandianLink/blob/main/CHANGELOG.md";
+const CHANGELOG_WEB_EN_URL: &str = "https://github.com/hangxianli/ShandianLink/blob/main/CHANGELOG.en.md";
 
 const BUNDLED_CHANGELOG_ZH: &str = include_str!("../../../CHANGELOG.md");
 const BUNDLED_CHANGELOG_EN: &str = include_str!("../../../CHANGELOG.en.md");
@@ -121,7 +121,7 @@ struct DebugOverride {
 fn debug_install_qa_enabled() -> bool {
     #[cfg(debug_assertions)]
     {
-        std::env::var("MUSE_CONNECTOR_UPDATE_QA").ok().as_deref() == Some("1")
+        std::env::var("SHANDIANLINK_UPDATE_QA").ok().as_deref() == Some("1")
     }
     #[cfg(not(debug_assertions))]
     {
@@ -197,8 +197,8 @@ fn parse_debug_override(endpoint: String, key: Option<String>) -> Option<DebugOv
 fn debug_override() -> Option<DebugOverride> {
     #[cfg(debug_assertions)]
     {
-        let endpoint = std::env::var("MUSE_CONNECTOR_UPDATE_ENDPOINT").ok()?;
-        let key = std::env::var("MUSE_CONNECTOR_UPDATE_PUBLIC_KEY").ok();
+        let endpoint = std::env::var("SHANDIANLINK_UPDATE_ENDPOINT").ok()?;
+        let key = std::env::var("SHANDIANLINK_UPDATE_PUBLIC_KEY").ok();
         parse_debug_override(endpoint, key)
     }
     #[cfg(not(debug_assertions))]
@@ -296,7 +296,7 @@ pub async fn fetch_remote_changelog(
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(CHANGELOG_TIMEOUT)
-        .user_agent(concat!("MuseLink/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("ShandianLink/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|_| "无法初始化更新日志请求客户端".to_string())?;
     let mut response = client
@@ -406,7 +406,7 @@ async fn check_static_manifest(
             }
         }))
         .timeout(CHECK_TIMEOUT)
-        .user_agent(concat!("MuseLink/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("ShandianLink/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|_| "更新检查暂时不可用，请稍后重试".to_string())?;
     let mut response = client.get(&endpoint).send().await.map_err(|error| {
@@ -753,7 +753,7 @@ mod tests {
             "version": "v0.2.2",
             "platforms": {
                 "windows-x86_64": {
-                    "url": "https://github.com/Aenvo/MuseLink/releases/download/v0.2.2/MuseLink-0.2.2-windows-x64-setup.exe",
+                    "url": "https://shandianyuncloud.top/download/shandianlink/ShandianLink-0.2.2-windows-x64-setup.exe",
                     "signature": "disposable-invalid-signature"
                 }
             }
@@ -793,7 +793,7 @@ mod tests {
     #[test]
     fn nsis_uninstaller_detection_distinguishes_installed_and_portable() {
         let dir = std::env::temp_dir().join(format!(
-            "muselink-updater-kind-{}",
+            "shandianlink-updater-kind-{}",
             crate::core::token::generate()
         ));
         std::fs::create_dir_all(&dir).unwrap();

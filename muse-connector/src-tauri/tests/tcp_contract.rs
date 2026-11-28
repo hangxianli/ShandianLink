@@ -1,5 +1,5 @@
 //! 真正监听临时端口验证 HTTP 契约，不加载 ~/.muse-bridge。
-use muse_connector_lib::core::{
+use shandianlink_lib::core::{
     api::{self, ApiOptions, ApiState, BridgePaths},
     config::BridgeConfig,
     token,
