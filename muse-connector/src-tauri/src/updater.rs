@@ -23,14 +23,15 @@ use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_updater::{Error as UpdaterError, Update, UpdaterExt};
 
 pub const RELEASES_PAGE_URL: &str = "https://shandianyuncloud.top/download/shandianlink/";
-const DEFAULT_MANIFEST_URL: &str =
-    "https://shandianyuncloud.top/download/shandianlink/latest.json";
+const DEFAULT_MANIFEST_URL: &str = "https://shandianyuncloud.top/download/shandianlink/latest.json";
 const CHANGELOG_RAW_ZH_URL: &str =
     "https://raw.githubusercontent.com/hangxianli/ShandianLink/main/CHANGELOG.md";
 const CHANGELOG_RAW_EN_URL: &str =
     "https://raw.githubusercontent.com/hangxianli/ShandianLink/main/CHANGELOG.en.md";
-const CHANGELOG_WEB_ZH_URL: &str = "https://github.com/hangxianli/ShandianLink/blob/main/CHANGELOG.md";
-const CHANGELOG_WEB_EN_URL: &str = "https://github.com/hangxianli/ShandianLink/blob/main/CHANGELOG.en.md";
+const CHANGELOG_WEB_ZH_URL: &str =
+    "https://github.com/hangxianli/ShandianLink/blob/main/CHANGELOG.md";
+const CHANGELOG_WEB_EN_URL: &str =
+    "https://github.com/hangxianli/ShandianLink/blob/main/CHANGELOG.en.md";
 
 const BUNDLED_CHANGELOG_ZH: &str = include_str!("../../../CHANGELOG.md");
 const BUNDLED_CHANGELOG_EN: &str = include_str!("../../../CHANGELOG.en.md");

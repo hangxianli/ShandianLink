@@ -1,10 +1,10 @@
 //! 真正监听临时端口验证 HTTP 契约，不加载 ~/.muse-bridge。
+use serde_json::{Value, json};
 use shandianlink_lib::core::{
     api::{self, ApiOptions, ApiState, BridgePaths},
     config::BridgeConfig,
     token,
 };
-use serde_json::{Value, json};
 use std::path::PathBuf;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 struct Fixture(PathBuf);

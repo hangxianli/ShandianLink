@@ -2675,8 +2675,9 @@ mod tests {
     #[tokio::test]
     async fn write_read_roundtrip_text() {
         let e = setup(false, default_opts());
-        let body = json!({"root":"r","path":"notes/todo.txt","content":"你好，ShandianLink\nline 2"})
-            .to_string();
+        let body =
+            json!({"root":"r","path":"notes/todo.txt","content":"你好，ShandianLink\nline 2"})
+                .to_string();
         let (c, v, _) = call(&e.app, "POST", "/api/write", Some(&e.token), &body).await;
         assert_eq!(c, 200);
         assert_eq!(v["ok"], true);
