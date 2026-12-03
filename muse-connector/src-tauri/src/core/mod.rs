@@ -1,19 +1,25 @@
 pub mod access;
 pub(crate) mod access_runtime;
+pub(crate) mod agent_tokens;
 pub mod api;
 pub mod audit;
 pub mod config;
+pub(crate) mod env_scrub;
 #[cfg(windows)]
 mod everything;
 pub(crate) mod exec_policy;
 pub(crate) mod exec_runtime;
-mod handle;
+pub(crate) mod handle;
 mod index_storage;
 #[cfg(windows)]
 pub(crate) mod job;
 pub mod path_guard;
+pub(crate) mod remote_approval;
+pub(crate) mod remote_approval_api;
 #[cfg(windows)]
 pub(crate) mod sandbox;
 pub mod search;
+#[cfg(target_os = "macos")]
+mod spotlight;
 pub mod storage;
 pub mod token;
