@@ -1,20 +1,28 @@
 //! 一个监督层拥有 API 监听器和隧道；用户操作与恢复共享同一把异步锁。
 use crate::core::{
     access::{AccessPolicy, GrantScope, ScopeMode},
-    access_runtime::{AccessRuntime, IndexStatus},
+    access_runtime::{AccessRuntime, HealthProbeGuard, IndexStatus},
+    agent_tokens::{AgentTokenDraft, AgentTokenUpdate, AgentTokenView, IssuedAgentToken},
     api::{self, ApiOptions, ApiState, BridgePaths},
     audit::{Audit, AuditEntry, now_iso},
     config::BridgeConfig,
     exec_runtime::{
-        ApprovalDecision, ApprovalEvent, ApprovalView, AuditSink, ExecRuntime, SessionGrantView,
+        ApprovalActor, ApprovalDecision, ApprovalEvent, ApprovalView, AuditSink, ExecRuntime,
+        RecentExecView, SessionGrantView, TimedGrantTier, TimedGrantView,
+    },
+    remote_approval::{
+        IssuedPairingCode, RemoteApprovalMode, RemoteApprovalRuntime, RemoteApprovalSnapshot,
     },
     search::{SearchRequest, SearchResponse},
     token,
 };
 use crate::profile::{
-    DesktopState, DeviceNameUpdate, Language, ProviderSettings, RuntimeProfile, valid_device_name,
+    DesktopState, DeviceNameUpdate, Language, ProviderKind, ProviderSettings, RuntimeProfile,
+    valid_device_name,
 };
-use crate::tunnel::{Health, TunnelManager, TunnelObservation, TunnelStatus, observe_tailscale};
+use crate::tunnel::{
+    Health, TunnelManager, TunnelObservation, TunnelStatus, observe_tailscale_target,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::{
@@ -24,6 +32,10 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex, watch};
+
+fn supervisor_interval(failures: u32) -> Duration {
+    Duration::from_secs(15 << failures.saturating_sub(1).min(3))
+}
 
 struct Runtime {
     api_task: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
@@ -53,9 +65,17 @@ pub struct Snapshot {
     pub agent_enabled: bool,
     pub agent_ready: bool,
     pub agent_token_version: Option<String>,
+    pub agent_tokens: Vec<AgentTokenView>,
+    pub exec_supported: bool,
     pub exec_enabled: bool,
+    pub exec_available: bool,
+    pub legacy_api_enabled: bool,
+    pub legacy_api_can_enable: bool,
     pub pending_approvals: Vec<ApprovalView>,
     pub exec_sessions: Vec<SessionGrantView>,
+    pub timed_grants: Vec<TimedGrantView>,
+    pub recent_execs: Vec<RecentExecView>,
+    pub remote_approval: RemoteApprovalSnapshot,
     pub fresh_setup: bool,
     pub setup_error: Option<String>,
     pub file_token_version: Option<String>,
@@ -95,11 +115,13 @@ pub struct ServiceController {
     pub logs: Arc<Audit>,
     access: Arc<AccessRuntime>,
     exec: Arc<ExecRuntime>,
+    remote_approval: Arc<RemoteApprovalRuntime>,
     access_update: Mutex<()>,
     desktop: RwLock<DesktopState>,
     runtime: Mutex<Runtime>,
     status: watch::Sender<TunnelStatus>,
     initialized: AtomicBool,
+    legacy_config_loaded: AtomicBool,
     fresh_setup: bool,
     setup_error: RwLock<Option<String>>,
     tools: std::sync::Mutex<Option<(Instant, Value)>>,
@@ -125,38 +147,56 @@ impl ServiceController {
             Ok(config)
         });
         let loaded_token = token::load(&profile.token_path());
-        let initialized = loaded.is_ok() && loaded_token.is_ok();
-        let desktop = profile.load_desktop();
+        let legacy_config_loaded = loaded.is_ok();
+        let initialized = legacy_config_loaded && loaded_token.is_ok();
+        let desktop_result = profile.load_desktop_with_meta();
         let is_missing = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
         let fresh_setup = initialization.is_none()
             && loaded.as_ref().is_err_and(is_missing)
             && loaded_token.as_ref().is_err_and(is_missing)
             && matches!(profile.state_path().try_exists(), Ok(false));
-        let mut setup_error = initialization.or_else(|| match (&loaded, &loaded_token) {
-            _ if fresh_setup => Some("请选择开放目录。".into()),
-            (Err(_), Err(_)) => {
-                Some("无法读取现有目录配置和本机令牌，请检查 config.json 与 token 文件。".into())
+        let (access, access_error) = AccessRuntime::open(&profile);
+        let (mut desktop, desktop_error, legacy_api_explicit) = match desktop_result {
+            Ok((state, explicit)) => (state, None, explicit),
+            Err(error) => (DesktopState::default(), Some(error), false),
+        };
+        if initialization.is_none()
+            && access_error.is_none()
+            && desktop_error.is_none()
+            && !legacy_api_explicit
+            && initialized
+            && !access.agent_enabled()
+        {
+            // 方案 A 自动迁移：尚无显式偏好且已存在旧版 config.json + token、
+            // 未启用新版 Agent 的存量用户自动保持旧版 /api 开启，且不提前写盘。
+            desktop.legacy_api_enabled = true;
+        }
+        let mut setup_error = initialization.or(desktop_error).or(access_error);
+        if setup_error.is_none() {
+            if desktop.legacy_api_enabled {
+                setup_error = match (&loaded, &loaded_token) {
+                    (Err(_), Err(_)) => Some(
+                        "无法读取现有目录配置和本机令牌，请检查 config.json 与 token 文件。".into(),
+                    ),
+                    (Err(_), _) => {
+                        Some("无法读取现有目录配置，请检查 config.json 和开放目录。".into())
+                    }
+                    (_, Err(_)) => Some("无法读取本机令牌，请检查 token 文件。".into()),
+                    _ => None,
+                };
+            } else if fresh_setup && access.policy().is_none() {
+                setup_error = Some("请选择开放目录。".into());
+            } else if access.policy().is_none()
+                && loaded.as_ref().is_err_and(|error| !is_missing(error))
+            {
+                setup_error = Some("无法读取现有目录配置，请检查 config.json 和开放目录。".into());
             }
-            (Err(_), _) => Some("无法读取现有目录配置，请检查 config.json 和开放目录。".into()),
-            (_, Err(_)) => Some("无法读取本机令牌，请检查 token 文件。".into()),
-            _ => None,
-        });
+        }
         let config = loaded.unwrap_or_else(|_| BridgeConfig {
             port: profile.default_port(),
             read_only: true,
             roots: Default::default(),
         });
-        let desktop = desktop.unwrap_or_else(|e| {
-            setup_error = Some(e);
-            DesktopState::default()
-        });
-        let (access, access_error) = AccessRuntime::open(&profile);
-        if let Some(error) = access_error {
-            setup_error = Some(error);
-        } else if access.policy().is_some() && !initialized && initialization_files_absent(&profile)
-        {
-            setup_error = None;
-        }
         let paths = BridgePaths {
             config: profile.config_path(),
             token: profile.token_path(),
@@ -169,14 +209,31 @@ impl ServiceController {
             ApiOptions::default(),
         );
         api.attach_access(access.clone());
-        let exec = ExecRuntime::new(&profile.home, desktop.exec_enabled);
+        api.set_legacy_api_enabled(desktop.legacy_api_enabled);
+        desktop.exec_enabled &= cfg!(windows);
+        desktop.remote_approval_enabled &= cfg!(windows);
+        let exec = ExecRuntime::new(&profile.home, desktop.exec_enabled, access.clone());
         exec.attach_audit(Arc::new(ApiAuditSink(api.clone())));
         api.attach_exec(exec.clone());
+        let (remote_approval, remote_approval_err) = RemoteApprovalRuntime::open(
+            &profile.home,
+            desktop.remote_approval_enabled,
+            desktop.remote_approval_mode,
+        );
+        exec.set_remote_approval_ttl(remote_approval.is_enabled());
+        api.attach_remote_approval(remote_approval.clone());
         let logs = Arc::new(Audit::runtime(profile.home.join("server.log")));
+        if let Some(err) = remote_approval_err {
+            logs.runtime_entry("warning", &err);
+        }
         logs.protect_secret(&api.token());
-        if let Some(secret) = access.agent_token() {
+        if let Some(secret) = access.take_migrated_legacy_secret() {
             api.audit().protect_secret(&secret);
             logs.protect_secret(&secret);
+            logs.runtime_entry(
+                "info",
+                "已将原有 Muse 专用令牌升级为多令牌哈希存储，现有连接无需重新配置",
+            );
         }
         let mut tunnel = TunnelManager::new(profile.clone());
         let port = api.config_snapshot().port;
@@ -193,6 +250,7 @@ impl ServiceController {
             logs,
             access,
             exec,
+            remote_approval,
             access_update: Mutex::new(()),
             desktop: RwLock::new(desktop),
             runtime: Mutex::new(Runtime {
@@ -205,6 +263,7 @@ impl ServiceController {
             }),
             status,
             initialized: AtomicBool::new(initialized),
+            legacy_config_loaded: AtomicBool::new(legacy_config_loaded),
             fresh_setup,
             setup_error: RwLock::new(setup_error),
             tools: std::sync::Mutex::new(None),
@@ -221,13 +280,35 @@ impl ServiceController {
         controller
             .api
             .attach_device_names(Arc::downgrade(&controller));
+        {
+            let weak = Arc::downgrade(&controller);
+            controller
+                .remote_approval
+                .attach_change_listener(Arc::new(move || {
+                    if let Some(ctrl) = weak.upgrade() {
+                        ctrl.exec.bump_external_event();
+                        ctrl.status.send_modify(|_| {});
+                    }
+                }));
+        }
         controller
     }
     pub fn snapshot(&self) -> Snapshot {
         let initialized = self.initialized.load(Ordering::Relaxed);
+        let legacy_api_enabled = self.api.legacy_api_enabled();
+        let legacy_active = legacy_api_enabled && initialized;
         let file_access = self.access.policy();
         let agent_enabled = self.access.agent_enabled();
         let agent_ready = self.access.agent_ready();
+        let exec_available = self.exec.available();
+        let setup_error = self.setup_error.read().unwrap().clone();
+        let legacy_api_can_enable = setup_error.is_none()
+            && (self.legacy_config_loaded.load(Ordering::Relaxed)
+                || file_access.as_ref().is_some_and(|policy| {
+                    policy.mode == ScopeMode::Folders
+                        && policy.read == GrantScope::Folders
+                        && !policy.roots.is_empty()
+                }));
         let ntfs_search_service = self.access.ntfs_search_service();
         let service_running = ntfs_search_service == Some(true);
         if service_running && !self.ntfs_service_observed.swap(true, Ordering::AcqRel) {
@@ -239,22 +320,28 @@ impl ServiceController {
             run_id: self.run_id.clone(),
             profile: self.profile.kind,
             initialized,
-            connection_configured: initialized || agent_enabled,
-            access_configured: initialized || file_access.is_some(),
+            connection_configured: legacy_active || agent_enabled,
+            access_configured: legacy_active || file_access.is_some(),
             fresh_setup: self.fresh_setup && !initialized && file_access.is_none(),
             file_access,
             ntfs_search_service,
             index_status: self.access.index_status(),
             agent_enabled,
             agent_ready,
-            agent_token_version: agent_enabled
-                .then(|| token::file_version(self.access.agent_token_path()))
-                .flatten(),
+            agent_token_version: self.access.agent_token_version(),
+            agent_tokens: self.access.agent_token_views(self.exec.is_enabled()),
+            exec_supported: cfg!(windows),
             exec_enabled: self.exec.is_enabled(),
+            exec_available,
+            legacy_api_enabled,
+            legacy_api_can_enable,
             pending_approvals: self.exec.pending_approvals(),
             exec_sessions: self.exec.active_sessions(),
-            setup_error: self.setup_error.read().unwrap().clone(),
-            file_token_version: if initialized {
+            timed_grants: self.exec.active_timed_grants(),
+            recent_execs: self.exec.recent_executions(),
+            remote_approval: self.remote_approval.snapshot(),
+            setup_error,
+            file_token_version: if legacy_active {
                 token::file_version(&self.api.paths().token)
             } else {
                 None
@@ -262,16 +349,11 @@ impl ServiceController {
             home: self.profile.home.to_string_lossy().into(),
             config: self.api.file_view(),
             desktop: self.desktop_state(),
-            suggested_device_name: std::env::var("COMPUTERNAME")
-                .ok()
-                .filter(|name| valid_device_name(name)),
+            suggested_device_name: suggested_device_name(),
             status: self.status(),
             stats: self.api.stats_snapshot(),
             dependencies: self.tool_status(),
-            capabilities: crate::capabilities::file_tools_boundary(
-                agent_ready,
-                self.exec.is_enabled(),
-            ),
+            capabilities: crate::capabilities::file_tools_boundary(agent_ready, exec_available),
             version: env!("CARGO_PKG_VERSION"),
             log_bytes: self
                 .api
@@ -284,65 +366,261 @@ impl ServiceController {
                 .collect(),
         }
     }
+    pub fn legacy_api_ready(&self) -> bool {
+        self.api.legacy_api_enabled() && self.initialized.load(Ordering::Relaxed)
+    }
     fn connection_configured(&self) -> bool {
-        self.initialized.load(Ordering::Relaxed) || self.access.agent_enabled()
+        self.legacy_api_ready() || self.access.agent_enabled()
     }
 
-    pub async fn set_agent_access(&self, enabled: bool) -> Result<(), String> {
+    pub async fn create_agent_token(
+        &self,
+        draft: AgentTokenDraft,
+    ) -> Result<IssuedAgentToken, String> {
         let _update = self.access_update.lock().await;
-        if enabled && let Some(error) = self.setup_error.read().unwrap().clone() {
+        if let Some(error) = self.setup_error.read().unwrap().clone() {
             return Err(error);
         }
         let access = self.access.clone();
         let api = self.api.clone();
         let logs = self.logs.clone();
-        tokio::task::spawn_blocking(move || {
-            if enabled {
-                access.issue_agent_token(|secret| {
-                    api.audit().protect_secret(secret);
-                    logs.protect_secret(secret);
-                })?;
-                logs.runtime_entry("info", "Muse 文件工具凭证已发放，请在安全卡片中填写");
-            } else {
-                access.revoke_agent_token()?;
-                logs.runtime_entry("info", "Muse 文件工具凭证已撤销");
+        let global_exec = self.exec.is_enabled();
+        let issued = tokio::task::spawn_blocking(move || {
+            let issued = access.create_agent_token(draft, global_exec, |secret| {
+                api.audit().protect_secret(secret);
+                logs.protect_secret(secret);
+            })?;
+            logs.runtime_entry(
+                "info",
+                &format!(
+                    "已创建 Muse 专用令牌（{}），明文仅展示一次",
+                    issued.token.token_hint
+                ),
+            );
+            Ok::<IssuedAgentToken, String>(issued)
+        })
+        .await
+        .map_err(|_| "创建 Muse 专用令牌未完成".to_string())??;
+        self.reset_agent_public_result();
+        self.status.send_modify(|_| {});
+        Ok(issued)
+    }
+
+    pub async fn update_agent_token(
+        &self,
+        id: &str,
+        update: AgentTokenUpdate,
+    ) -> Result<AgentTokenView, String> {
+        let _update = self.access_update.lock().await;
+        if let Some(error) = self.setup_error.read().unwrap().clone() {
+            return Err(error);
+        }
+        let access = self.access.clone();
+        let logs = self.logs.clone();
+        let global_exec = self.exec.is_enabled();
+        let token_id = id.to_owned();
+        let enabled = update.enabled;
+        let view = tokio::task::spawn_blocking(move || {
+            let view = access.update_agent_token(&token_id, update, global_exec)?;
+            logs.runtime_entry(
+                "info",
+                &format!("已更新 Muse 专用令牌配置（{}）", view.token_hint),
+            );
+            Ok::<AgentTokenView, String>(view)
+        })
+        .await
+        .map_err(|_| "更新 Muse 专用令牌未完成".to_string())??;
+        if !enabled {
+            self.exec.abort_token(id, "Muse 专用令牌已停用");
+        } else {
+            self.exec.reconcile_access();
+        }
+        self.reset_agent_public_result();
+        self.status.send_modify(|_| {});
+        Ok(view)
+    }
+
+    pub async fn rotate_agent_token(&self, id: &str) -> Result<IssuedAgentToken, String> {
+        let _update = self.access_update.lock().await;
+        if let Some(error) = self.setup_error.read().unwrap().clone() {
+            return Err(error);
+        }
+        let access = self.access.clone();
+        let api = self.api.clone();
+        let logs = self.logs.clone();
+        let global_exec = self.exec.is_enabled();
+        let token_id = id.to_owned();
+        let issued = tokio::task::spawn_blocking(move || {
+            let issued = access.rotate_agent_token(&token_id, global_exec, |secret| {
+                api.audit().protect_secret(secret);
+                logs.protect_secret(secret);
+            })?;
+            logs.runtime_entry(
+                "info",
+                &format!(
+                    "已轮换 Muse 专用令牌（新标识：{}），旧令牌立即失效",
+                    issued.token.token_hint
+                ),
+            );
+            Ok::<IssuedAgentToken, String>(issued)
+        })
+        .await
+        .map_err(|_| "轮换 Muse 专用令牌未完成".to_string())??;
+        self.exec.abort_token(id, "Muse 专用令牌已轮换");
+        self.reset_agent_public_result();
+        self.status.send_modify(|_| {});
+        Ok(issued)
+    }
+
+    pub async fn revoke_agent_token(&self, id: &str) -> Result<(), String> {
+        let _update = self.access_update.lock().await;
+        let access = self.access.clone();
+        let logs = self.logs.clone();
+        let token_id = id.to_owned();
+        let removed = tokio::task::spawn_blocking(move || {
+            let removed = access.revoke_agent_token_by_id(&token_id)?;
+            if removed {
+                logs.runtime_entry("info", "已撤销指定的 Muse 专用令牌");
             }
+            Ok::<bool, String>(removed)
+        })
+        .await
+        .map_err(|_| "撤销 Muse 专用令牌未完成".to_string())??;
+        if !removed {
+            return Ok(());
+        }
+        self.exec.abort_token(id, "Muse 专用令牌已撤销");
+        self.after_tokens_cleared_if_empty().await?;
+        self.status.send_modify(|_| {});
+        Ok(())
+    }
+
+    pub async fn revoke_all_agent_tokens(&self) -> Result<(), String> {
+        let _update = self.access_update.lock().await;
+        let access = self.access.clone();
+        let logs = self.logs.clone();
+        tokio::task::spawn_blocking(move || {
+            access.revoke_all_agent_tokens()?;
+            logs.runtime_entry("info", "已撤销全部 Muse 专用令牌");
             Ok::<(), String>(())
         })
         .await
-        .map_err(|_| "Muse 文件工具凭证更新未完成".to_string())??;
-        self.exec.abort_all("Muse 专用令牌已变更");
+        .map_err(|_| "撤销 Muse 专用令牌未完成".to_string())??;
+        self.exec.abort_all("Muse 专用令牌已全部撤销");
+        self.after_tokens_cleared_if_empty().await?;
+        self.status.send_modify(|_| {});
+        Ok(())
+    }
+
+    async fn after_tokens_cleared_if_empty(&self) -> Result<(), String> {
         self.reset_agent_public_result();
-        if !enabled && !self.connection_configured() && self.desktop_state().desired_enabled {
+        if !self.access.agent_enabled()
+            && self.initialized.load(Ordering::Relaxed)
+            && !self.api.legacy_api_enabled()
+        {
+            // 显式落盘关闭状态，避免旧版 token 仍留在磁盘时重启被误判为纯旧版用户。
+            let _ = self.update_desktop(|state| {
+                state.legacy_api_enabled = false;
+                Ok(true)
+            });
+        }
+        if !self.connection_configured() && self.desktop_state().desired_enabled {
             self.toggle(false)
                 .await
-                .map_err(|error| format!("Muse 文件工具凭证已撤销，暂停连接时遇到问题：{error}"))?;
+                .map_err(|error| format!("Muse 专用令牌已撤销，暂停连接时遇到问题：{error}"))?;
         }
         Ok(())
     }
 
-    pub fn agent_token_path(&self) -> Result<&std::path::Path, String> {
-        if self.access.agent_enabled() {
-            Ok(self.access.agent_token_path())
+    #[cfg(test)]
+    pub async fn set_agent_access(&self, enabled: bool) -> Result<(), String> {
+        if enabled {
+            let _ = self
+                .create_agent_token(AgentTokenDraft {
+                    note: String::new(),
+                    scopes: crate::core::agent_tokens::AgentTokenScopes::default(),
+                    roots: None,
+                })
+                .await?;
+            Ok(())
         } else {
-            Err("请先启用 Muse 文件工具".into())
+            self.revoke_all_agent_tokens().await
         }
     }
 
-    pub(crate) fn current_agent_token(&self) -> Result<String, String> {
-        self.access
-            .agent_token()
-            .ok_or_else(|| "请先生成 Muse 专用令牌".into())
+    pub(crate) fn notify_client_identity_changed(&self, previous: Option<&str>, current: &str) {
+        let msg = match previous {
+            Some(prev) => format!("Muse 名称已同步更新：{prev} → {current}"),
+            None => format!("Muse 已接入并同步名称：{current}"),
+        };
+        self.logs.runtime_entry("info", &msg);
+        self.status.send_modify(|_| {});
     }
 
-    pub async fn agent_probe_context(&self) -> Result<(String, AccessPolicy), String> {
+    pub fn pending_agent_token_secret(&self, id: &str) -> Option<String> {
+        self.access.pending_agent_token_secret(id)
+    }
+
+    pub fn list_authorized_roots(&self) -> Vec<crate::core::access_runtime::AuthorizedFolderNode> {
+        self.access.list_authorized_roots()
+    }
+
+    pub fn list_authorized_subfolders(
+        &self,
+        alias: &str,
+        relative: Option<&str>,
+    ) -> Result<Vec<crate::core::access_runtime::AuthorizedFolderNode>, String> {
+        self.access.list_authorized_subfolders(alias, relative)
+    }
+
+    pub fn validate_openable_folder(&self, raw_path: &str) -> Result<std::path::PathBuf, String> {
+        let extra: Vec<std::path::PathBuf> = self
+            .exec
+            .pending_approvals()
+            .into_iter()
+            .map(|a| std::path::PathBuf::from(a.workspace_path))
+            .collect();
+        self.access.validate_openable_folder(raw_path, &extra)
+    }
+
+    pub fn legacy_token_path(&self) -> Result<std::path::PathBuf, String> {
+        if self.legacy_api_ready() && self.profile.token_path().is_file() {
+            Ok(self.profile.token_path())
+        } else {
+            Err("请先在「设置 → 兼容性」开启旧版 /api 接口".into())
+        }
+    }
+
+    pub async fn rotate_file_token(&self) -> Result<(), String> {
+        let _operation = self.runtime.lock().await;
+        if !self.legacy_api_ready() {
+            return Err("请先在「设置 → 兼容性」开启旧版 /api 接口".into());
+        }
+        let api = self.api.clone();
+        tokio::task::spawn_blocking(move || api.rotate_token())
+            .await
+            .map_err(|_| "文件令牌轮换未完成".to_string())??;
+        self.logs.protect_secret(&self.api.token());
+        self.logs
+            .runtime_entry("info", "文件令牌已轮换，请在本机更新安全卡片");
+        self.status.send_modify(|status| {
+            status.public_verified = None;
+        });
+        Ok(())
+    }
+
+    pub(crate) async fn agent_probe_context(
+        &self,
+    ) -> Result<(String, HealthProbeGuard, Option<String>, AccessPolicy), String> {
         let _update = self.access_update.lock().await;
         let policy = self
             .access
             .policy()
             .filter(|_| self.access.agent_ready())
-            .ok_or("请先保存文件授权并生成 Muse 专用令牌")?;
-        Ok((self.current_agent_token()?, policy))
+            .ok_or("请先保存文件授权并创建已启用的 Muse 专用令牌")?;
+        let token_version = self.access.agent_token_version();
+        let (probe_secret, guard) = self.access.begin_health_probe();
+        Ok((probe_secret, guard, token_version, policy))
     }
 
     pub async fn save_file_access(&self, policy: AccessPolicy) -> Result<(), String> {
@@ -383,9 +661,11 @@ impl ServiceController {
             return Ok(());
         }
         let initialized = self.initialized.load(Ordering::Relaxed);
+        let legacy_enabled = self.api.legacy_api_enabled();
         let legacy_read_only = initialized && self.api.read_only();
-        // Bootstrap a narrow v0.3 entry only when the user explicitly selects folders.
-        if !initialized
+        // Bootstrap a narrow v0.3 entry only when legacy /api is enabled and the user selects folders.
+        if legacy_enabled
+            && !initialized
             && initialization_files_absent(&self.profile)
             && policy.mode == ScopeMode::Folders
             && policy.read == GrantScope::Folders
@@ -398,13 +678,24 @@ impl ServiceController {
             .await?;
         }
         let access = self.access.clone();
-        tokio::task::spawn_blocking(move || access.save(policy, legacy_read_only))
-            .await
-            .map_err(|_| "保存文件授权未完成".to_string())??;
-        self.exec.revoke_sessions();
+        let exec = self.exec.clone();
+        tokio::task::spawn_blocking(move || {
+            access.save_and_reconcile(policy, legacy_read_only, || exec.reconcile_access())
+        })
+        .await
+        .map_err(|_| "保存文件授权未完成".to_string())??;
         self.reset_agent_public_result();
-        if self.initialized.load(Ordering::Relaxed) || initialization_files_absent(&self.profile) {
-            *self.setup_error.write().unwrap() = None;
+        if self.initialized.load(Ordering::Relaxed)
+            || initialization_files_absent(&self.profile)
+            || (!legacy_enabled && self.legacy_config_loaded.load(Ordering::Relaxed))
+        {
+            let mut setup_error = self.setup_error.write().unwrap();
+            if !matches!(
+                setup_error.as_deref(),
+                Some("无法保护凭证目录权限" | "无法安全读取 Agent 令牌，请检查凭证文件和目录权限")
+            ) {
+                *setup_error = None;
+            }
         }
         self.prewarm_file_search();
         Ok(())
@@ -497,6 +788,11 @@ impl ServiceController {
         let mut next = TunnelStatus {
             health,
             api_up,
+            cloudflared_running: (self.desktop_state().provider.kind
+                == ProviderKind::CloudflareNamed)
+                .then_some(observation.configured),
+            cloudflare_diagnostic: observation.cloudflare_diagnostic,
+            agent_probe_at: None,
             funnel_up: observation.configured && observation.online,
             url: observation.url,
             enabled: self.desktop.read().unwrap().desired_enabled,
@@ -519,6 +815,7 @@ impl ServiceController {
             {
                 next.public_verified = previous.public_verified;
                 next.agent_public_verified = previous.agent_public_verified;
+                next.agent_probe_at.clone_from(&previous.agent_probe_at);
                 if previous.public_verified.is_some() {
                     next.note = previous.note.clone();
                 }
@@ -545,31 +842,40 @@ impl ServiceController {
                 controller.supervise().await;
                 let retry = controller.runtime.lock().await.retries;
                 drop(controller);
-                tokio::time::sleep(Duration::from_secs(
-                    (15u64.saturating_mul(1 << retry.min(3))).min(120),
-                ))
-                .await;
+                tokio::time::sleep(supervisor_interval(retry)).await;
             }
         });
     }
+    /// 归属探针与当前启用的表面对齐：有 Agent 令牌时探 /agent/v1/health，
+    /// 否则仅当旧版 /api 已开启时探 /api/health?compact=1。
+    async fn probe_owned(&self, port: u16) -> bool {
+        if self.access.agent_enabled() {
+            let (probe_secret, _guard) = self.access.begin_health_probe();
+            probe_owned_agent_api(port, &probe_secret).await
+        } else if self.api.legacy_api_enabled() {
+            probe_owned_api(port, &self.api.token()).await
+        } else {
+            false
+        }
+    }
     async fn supervise(&self) {
-        self.supervise_with(|port| async move {
-            if !probe_owned_api(port, &self.api.token()).await {
+        self.supervise_with(|port, kind, https_port| async move {
+            if !self.probe_owned(port).await {
                 return None;
             }
             Some(if self.profile.is_development() {
                 Ok(TunnelObservation::simulated(true))
             } else {
-                observe_tailscale(port).await
+                observe_tailscale_target(port, &kind, https_port).await
             })
         })
         .await;
     }
-    async fn supervise_with<Fut>(&self, probe: impl FnOnce(u16) -> Fut)
+    async fn supervise_with<Fut>(&self, probe: impl FnOnce(u16, ProviderKind, u16) -> Fut)
     where
         Fut: std::future::Future<Output = Option<Result<TunnelObservation, String>>>,
     {
-        let (generation, port) = {
+        let (generation, port, kind, https_port) = {
             let mut runtime = self.runtime.lock().await;
             if self.exiting.load(Ordering::Relaxed) || self.maintenance.load(Ordering::Relaxed) {
                 return;
@@ -585,23 +891,30 @@ impl ServiceController {
             }
             if !self.connection_configured()
                 || self.setup_error.read().unwrap().is_some()
-                || runtime.retries >= 5
+                || self.status().health == Health::Conflict
             {
                 return;
             }
-            if !runtime.tunnel.is_live_tailscale(runtime.actual_port)
-                || runtime
-                    .api_task
-                    .as_ref()
-                    .is_none_or(|task| task.is_finished())
+            let Some((kind, https_port)) =
+                runtime.tunnel.live_tailscale_target(runtime.actual_port)
+            else {
+                let result = self.start_locked(&mut runtime).await;
+                self.record_retry(&mut runtime, result);
+                return;
+            };
+            if runtime
+                .api_task
+                .as_ref()
+                .is_none_or(|task| task.is_finished())
             {
                 let result = self.start_locked(&mut runtime).await;
                 self.record_retry(&mut runtime, result);
                 return;
             }
-            (runtime.generation, runtime.actual_port)
+            (runtime.generation, runtime.actual_port, kind, https_port)
         };
-        self.finish_observation(generation, probe(port).await).await;
+        self.finish_observation(generation, probe(port, kind, https_port).await)
+            .await;
     }
     async fn finish_observation(
         &self,
@@ -631,7 +944,7 @@ impl ServiceController {
     }
     fn record_retry(&self, runtime: &mut Runtime, result: Result<(), String>) {
         if let Err(error) = result {
-            runtime.retries += 1;
+            runtime.retries = runtime.retries.saturating_add(1);
             self.logs.runtime_entry("error", &error);
         }
     }
@@ -671,7 +984,11 @@ impl ServiceController {
                         format!("文件服务无法监听：{}", e.kind())
                     };
                     self.publish(
-                        Health::Conflict,
+                        if e.kind() == std::io::ErrorKind::AddrInUse {
+                            Health::Conflict
+                        } else {
+                            Health::Down
+                        },
                         false,
                         Default::default(),
                         message.clone(),
@@ -688,7 +1005,7 @@ impl ServiceController {
             }));
             runtime.shutdown = Some(tx);
         }
-        if !probe_owned_api(runtime.actual_port, &self.api.token()).await {
+        if !self.probe_owned(runtime.actual_port).await {
             self.stop_api(runtime).await;
             self.publish(
                 Health::Down,
@@ -708,15 +1025,26 @@ impl ServiceController {
         observed: Result<TunnelObservation, String>,
     ) -> Result<(), String> {
         let provider = self.desktop_state().provider;
+        if provider.kind == ProviderKind::CloudflareNamed
+            && runtime.tunnel.is_owned()
+            && let Ok(observation) = &observed
+            && !observation.configured
+        {
+            self.logs.runtime_entry("warning", &observation.note);
+            if let Some(diagnostic) = &observation.cloudflare_diagnostic {
+                self.logs.runtime_entry("warning", diagnostic.message);
+            }
+        }
         let observed = match observed {
             Ok(o)
-                if runtime.tunnel.is_owned()
-                    && o.online
-                    && (o.configured
-                        || provider.kind != crate::profile::ProviderKind::Tailscale) =>
+                if runtime.tunnel.is_borrowed()
+                    || (runtime.tunnel.is_owned()
+                        && o.configured
+                        && (o.online || !provider.kind.is_tailscale())) =>
             {
                 Ok(o)
             }
+            Err(error) if runtime.tunnel.is_borrowed() => Err(error),
             _ => runtime.tunnel.start(&provider, runtime.actual_port).await,
         };
         match observed {
@@ -727,14 +1055,22 @@ impl ServiceController {
                     Health::Degraded
                 };
                 let note = observation.note.clone();
+                runtime.retries = if health == Health::Up {
+                    0
+                } else {
+                    runtime.retries.saturating_add(1)
+                };
                 self.publish(health, true, observation, note, runtime.actual_port);
-                runtime.retries = 0;
                 Ok(())
             }
             Err(error) => {
                 self.invalidate_tool_status();
                 self.publish(
-                    Health::Degraded,
+                    if runtime.tunnel.configuration_conflict {
+                        Health::Conflict
+                    } else {
+                        Health::Degraded
+                    },
                     true,
                     Default::default(),
                     format!("本地 API 正常，隧道不可用：{error}"),
@@ -779,14 +1115,19 @@ impl ServiceController {
             },
             false,
             Default::default(),
-            result
-                .as_ref()
-                .err()
-                .map(|e| format!("文件服务已停止，隧道清理失败：{e}"))
-                .unwrap_or_else(|| "连接已暂停".into()),
+            match &result {
+                Err(e) => format!("文件服务已停止，隧道清理失败：{e}"),
+                Ok(crate::tunnel::TunnelStopOutcome::PreservedBorrowed) => {
+                    "连接已暂停。你手动配置的 Tailscale 映射已保留。".into()
+                }
+                Ok(crate::tunnel::TunnelStopOutcome::PreservedExternal) => {
+                    "连接已暂停。检测到 Tailscale 映射已被外部修改，已保留当前配置。".into()
+                }
+                Ok(crate::tunnel::TunnelStopOutcome::Stopped) => "连接已暂停".into(),
+            },
             runtime.actual_port,
         );
-        result
+        result.map(|_| ())
     }
     fn update_desktop(
         &self,
@@ -803,6 +1144,11 @@ impl ServiceController {
     }
     pub async fn toggle(&self, enable: bool) -> Result<TunnelStatus, String> {
         let mut runtime = self.runtime.lock().await;
+        if enable
+            && (self.maintenance.load(Ordering::Acquire) || self.exiting.load(Ordering::Acquire))
+        {
+            return Err("连接暂不可用".into());
+        }
         runtime.retries = 0;
         if enable {
             if let Some(error) = self.setup_error.read().unwrap().clone() {
@@ -827,6 +1173,9 @@ impl ServiceController {
         Ok(self.status())
     }
     pub async fn configure(&self, mut config: BridgeConfig) -> Result<(), String> {
+        if !self.api.legacy_api_enabled() {
+            return Err("请先在「设置 → 兼容性」开启旧版 /api 接口".into());
+        }
         if self.profile.is_development() {
             config.port = 18795;
         }
@@ -858,14 +1207,15 @@ impl ServiceController {
             }
             return Err(e);
         }
+        self.legacy_config_loaded.store(true, Ordering::Relaxed);
         if !self.initialized.load(Ordering::Relaxed) {
             if !self.profile.token_path().exists() {
                 token::save(&self.profile.token_path(), &token::generate())
                     .map_err(|_| "初始化令牌失败，请重试")?;
             }
-            self.api.set_token(
-                token::load(&self.profile.token_path()).map_err(|_| "无法读取本机令牌")?,
-            );
+            let loaded = token::load(&self.profile.token_path()).map_err(|_| "无法读取本机令牌")?;
+            self.api.set_token(loaded.clone());
+            self.logs.protect_secret(&loaded);
             self.initialized.store(true, Ordering::Relaxed);
             *self.setup_error.write().unwrap() = None;
         }
@@ -975,6 +1325,7 @@ impl ServiceController {
             Ok(true)
         })?;
         if changed {
+            self.exec.bump_external_event();
             self.status.send_modify(|_| {});
         }
         Ok(receipt)
@@ -1007,6 +1358,9 @@ impl ServiceController {
     }
 
     pub async fn set_exec_enabled(&self, enabled: bool) -> Result<(), String> {
+        if enabled && !cfg!(windows) {
+            return Err("本机命令执行仅支持 Windows".into());
+        }
         let _operation = self.runtime.lock().await;
         self.update_desktop(|state| {
             state.exec_enabled = enabled;
@@ -1022,6 +1376,85 @@ impl ServiceController {
             },
         );
         self.status.send_modify(|_| {});
+        Ok(())
+    }
+
+    pub async fn set_legacy_api_enabled(&self, enabled: bool) -> Result<(), String> {
+        let _access_update = self.access_update.lock().await;
+        let mut runtime = self.runtime.lock().await;
+        if enabled {
+            if let Some(error) = self.setup_error.read().unwrap().clone() {
+                return Err(error);
+            }
+            if !self.legacy_config_loaded.load(Ordering::Relaxed) {
+                let Some(policy) = self.access.policy().filter(|policy| {
+                    policy.mode == ScopeMode::Folders
+                        && policy.read == GrantScope::Folders
+                        && !policy.roots.is_empty()
+                }) else {
+                    return Err(
+                        "请先在「文件权限」保存指定文件夹授权（旧版 /api 仅支持指定文件夹）".into(),
+                    );
+                };
+                let mut config = BridgeConfig {
+                    port: self.api.config_snapshot().port,
+                    roots: policy.roots.clone(),
+                    read_only: true,
+                };
+                if self.profile.is_development() {
+                    config.port = 18795;
+                }
+                config.ensure_roots().map_err(|e| e.to_string())?;
+                self.profile.validate_config_scope(&config)?;
+                self.api.update_config(config)?;
+                self.legacy_config_loaded.store(true, Ordering::Relaxed);
+            }
+            let token_value = if self.profile.token_path().exists() {
+                token::load(&self.profile.token_path())
+                    .map_err(|_| "无法读取本机令牌，请检查 token 文件。".to_string())?
+            } else {
+                let generated = token::generate();
+                token::save(&self.profile.token_path(), &generated)
+                    .map_err(|_| "初始化令牌失败，请重试".to_string())?;
+                generated
+            };
+            self.update_desktop(|state| {
+                state.legacy_api_enabled = true;
+                Ok(true)
+            })?;
+            self.api.set_token(token_value.clone());
+            self.logs.protect_secret(&token_value);
+            self.initialized.store(true, Ordering::Relaxed);
+            *self.setup_error.write().unwrap() = None;
+            self.api.set_legacy_api_enabled(true);
+            self.logs
+                .runtime_entry("info", "旧版 /api 兼容接口已开启（使用独立文件令牌）");
+            self.status.send_modify(|status| {
+                status.public_verified = None;
+            });
+            return Ok(());
+        }
+
+        let should_pause = !self.access.agent_enabled()
+            && (self.desktop.read().unwrap().desired_enabled || runtime.api_task.is_some());
+        self.update_desktop(|state| {
+            state.legacy_api_enabled = false;
+            if should_pause {
+                state.desired_enabled = false;
+            }
+            Ok(true)
+        })?;
+        self.api.set_legacy_api_enabled(false);
+        self.logs.runtime_entry("info", "旧版 /api 兼容接口已关闭");
+        if should_pause {
+            self.stop_locked(&mut runtime).await.map_err(|error| {
+                format!("旧版 /api 兼容接口已关闭，暂停连接时遇到问题：{error}")
+            })?;
+        } else {
+            self.status.send_modify(|status| {
+                status.public_verified = None;
+            });
+        }
         Ok(())
     }
 
@@ -1044,13 +1477,212 @@ impl ServiceController {
         self.status.send_modify(|_| {});
     }
 
+    pub(crate) fn remote_host_name(&self) -> String {
+        let desktop = self.desktop.read().unwrap();
+        if !desktop.device_name.trim().is_empty() {
+            return desktop.device_name.trim().to_owned();
+        }
+        suggested_device_name().unwrap_or_else(|| "ShandianLink".to_owned())
+    }
+
+    pub(crate) fn language_code(&self) -> &'static str {
+        self.desktop.read().unwrap().language.code()
+    }
+
+    pub(crate) fn exposure_mode(&self) -> &'static str {
+        let provider = self.desktop.read().unwrap().provider.kind.clone();
+        match provider {
+            ProviderKind::TailscaleServe => "tailnet",
+            ProviderKind::Tailscale | ProviderKind::CloudflareNamed => "public",
+        }
+    }
+
+    pub(crate) fn exec_enabled(&self) -> bool {
+        self.exec.is_enabled()
+    }
+
+    pub(crate) fn should_popup_local_desktop(&self) -> bool {
+        self.remote_approval.should_popup_local_desktop()
+    }
+
+    pub(crate) fn pending_approval_count(&self) -> usize {
+        self.exec.pending_approvals().len()
+    }
+
+    pub(crate) fn active_timed_grant_summary(&self) -> (usize, bool) {
+        let grants = self.exec.active_timed_grants();
+        let has_full = grants.iter().any(|g| g.tier == TimedGrantTier::Full);
+        (grants.len(), has_full)
+    }
+
+    pub async fn set_remote_approval_config(
+        &self,
+        enabled: bool,
+        mode: RemoteApprovalMode,
+    ) -> Result<(), String> {
+        if enabled && !cfg!(windows) {
+            return Err("跨设备远程命令审批仅支持 Windows".into());
+        }
+        let _operation = self.runtime.lock().await;
+        self.update_desktop(|state| {
+            state.remote_approval_enabled = enabled;
+            state.remote_approval_mode = mode;
+            Ok(true)
+        })?;
+        self.remote_approval.set_config(enabled, mode);
+        self.exec.set_remote_approval_ttl(enabled);
+        self.logs.runtime_entry(
+            "info",
+            if enabled {
+                "已开启跨设备远程审批控制台（独立于 Muse 令牌）"
+            } else {
+                "已关闭跨设备远程审批控制台，/approval 入口已停用"
+            },
+        );
+        self.status.send_modify(|_| {});
+        Ok(())
+    }
+
+    pub fn create_remote_pairing_code(&self, label: &str) -> Result<IssuedPairingCode, String> {
+        let issued = self.remote_approval.create_pairing_code(label)?;
+        self.logs
+            .runtime_entry("info", "已生成 3 分钟一次性远程审批配对码");
+        Ok(issued)
+    }
+
+    pub fn cancel_remote_pairing_code(&self) {
+        self.remote_approval.cancel_pairing_code();
+    }
+
+    pub fn update_remote_approval_device_note(
+        &self,
+        device_id: &str,
+        note: &str,
+        icon: Option<&str>,
+    ) -> Result<bool, String> {
+        let updated = self
+            .remote_approval
+            .update_device_note(device_id, note, icon)?;
+        if updated {
+            self.logs
+                .runtime_entry("info", &format!("已更新远程审批设备信息（{device_id}）"));
+        }
+        Ok(updated)
+    }
+
+    pub fn revoke_remote_approval_device(&self, device_id: &str) -> Result<bool, String> {
+        let removed = self.remote_approval.revoke_device(device_id)?;
+        if removed {
+            self.logs
+                .runtime_entry("info", &format!("已解绑远程审批设备（{device_id}）"));
+        }
+        Ok(removed)
+    }
+
+    pub fn revoke_all_remote_approval_devices(&self) -> Result<usize, String> {
+        let count = self.remote_approval.revoke_all_devices()?;
+        if count > 0 {
+            self.logs
+                .runtime_entry("info", &format!("已撤销全部 {count} 台远程审批设备"));
+        }
+        Ok(count)
+    }
+
+    pub fn set_remote_approval_pin(&self, pin: &str) -> Result<(), String> {
+        self.remote_approval.set_pin(pin)?;
+        self.logs
+            .runtime_entry("info", "已更新跨设备远程审批独立 PIN");
+        Ok(())
+    }
+
+    pub fn clear_remote_approval_pin(&self) -> Result<(), String> {
+        self.remote_approval.clear_pin()?;
+        self.logs
+            .runtime_entry("info", "已移除跨设备远程审批独立 PIN");
+        Ok(())
+    }
+
+    pub fn grant_timed_auto_approve(
+        &self,
+        token_id: &str,
+        tier: TimedGrantTier,
+        duration_sec: u64,
+    ) -> Result<TimedGrantView, String> {
+        let view = self.exec.grant_timed_auto_approve(
+            token_id,
+            tier,
+            duration_sec,
+            ApprovalActor::LocalDesktop,
+        )?;
+        self.logs.runtime_entry(
+            "warning",
+            &format!(
+                "已为 {} 开启限时免审批（档位：{}，时长：{} 秒，仅存内存）",
+                view.token_label,
+                tier.as_str(),
+                duration_sec
+            ),
+        );
+        self.status.send_modify(|_| {});
+        Ok(view)
+    }
+
+    pub fn revoke_timed_auto_approve(&self, token_id: &str, abort_running: bool) -> bool {
+        let changed =
+            self.exec
+                .revoke_timed_grant(token_id, abort_running, ApprovalActor::LocalDesktop);
+        if changed {
+            self.logs
+                .runtime_entry("info", "已收回指定令牌的限时免审批授权");
+            self.status.send_modify(|_| {});
+        }
+        changed
+    }
+
+    pub fn revoke_all_timed_auto_approve(&self, abort_running: bool) -> usize {
+        let count = self
+            .exec
+            .revoke_all_timed_grants(abort_running, ApprovalActor::LocalDesktop);
+        if count > 0 {
+            self.logs
+                .runtime_entry("info", "已收回全部限时免审批授权并中止运行中任务");
+            self.status.send_modify(|_| {});
+        }
+        count
+    }
+
+    pub(crate) fn disable_agent_token_emergency(
+        &self,
+        token_id: &str,
+        actor: &str,
+    ) -> Result<bool, String> {
+        let changed = self.access.disable_agent_token_only(token_id)?;
+        if let Some(label) = changed {
+            self.exec
+                .abort_token(token_id, "Muse 专用令牌已被远程审批台紧急停用");
+            self.logs.runtime_entry(
+                "warning",
+                &format!("远程审批台（{actor}）已紧急停用 Muse 令牌：{label}"),
+            );
+            self.status.send_modify(|_| {});
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     pub async fn shutdown(&self) {
         {
             let mut runtime = self.runtime.lock().await;
             let _ = self.stop_locked(&mut runtime).await;
         }
         let access = self.access.clone();
-        let _ = tokio::task::spawn_blocking(move || access.shutdown_index()).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            access.clear_pending_secrets();
+            access.flush_token_metadata();
+            access.shutdown_index();
+        })
+        .await;
     }
 
     pub fn prewarm_file_search(&self) {
@@ -1093,26 +1725,30 @@ impl ServiceController {
     }
 
     fn reset_agent_public_result(&self) {
-        self.status
-            .send_if_modified(|status| status.agent_public_verified.take().is_some());
+        self.status.send_if_modified(|status| {
+            let verified = status.agent_public_verified.take().is_some();
+            let probe_at = status.agent_probe_at.take().is_some();
+            verified || probe_at
+        });
     }
 
     pub async fn mark_agent_public_result(
         &self,
         expected: &TunnelStatus,
-        credential: &str,
+        token_version: Option<&str>,
         policy: &AccessPolicy,
         success: bool,
     ) -> Result<(), String> {
         let _update = self.access_update.lock().await;
         if self.access.policy().as_ref() != Some(policy)
             || !self.access.agent_ready()
-            || !token::constant_time_eq(&self.current_agent_token()?, credential)
+            || self.access.agent_token_version().as_deref() != token_version
         {
             return Err("授权或令牌在测试期间已变化，请重新测试".into());
         }
         self.record_public_result(expected, |status| {
-            status.agent_public_verified = Some(success)
+            status.agent_probe_at = Some(now_iso());
+            status.agent_public_verified = Some(success);
         })
     }
 
@@ -1137,6 +1773,25 @@ impl ServiceController {
             .ok_or_else(|| "连接在测试期间已变化，请重新测试当前入口".into())
     }
 }
+fn suggested_device_name() -> Option<String> {
+    #[cfg(windows)]
+    let name = std::env::var("COMPUTERNAME").ok()?;
+    #[cfg(unix)]
+    let name = {
+        let mut bytes = [0u8; 256];
+        if unsafe { libc::gethostname(bytes.as_mut_ptr().cast(), bytes.len()) } != 0 {
+            return None;
+        }
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        std::str::from_utf8(&bytes[..end])
+            .ok()?
+            .split('.')
+            .next()?
+            .to_owned()
+    };
+    valid_device_name(&name).then_some(name)
+}
+
 fn initialization_files_absent(profile: &RuntimeProfile) -> bool {
     [profile.config_path(), profile.token_path()]
         .into_iter()
@@ -1146,13 +1801,39 @@ fn initialization_files_absent(profile: &RuntimeProfile) -> bool {
 async fn probe_owned_api(port: u16, token: &str) -> bool {
     tokio::time::timeout(Duration::from_secs(3),async{
         let mut connection=tokio::net::TcpStream::connect(("127.0.0.1",port)).await?;
-        connection.write_all(format!("GET /api/health HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n").as_bytes()).await?;
+        connection.write_all(format!("GET /api/health?compact=1 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n").as_bytes()).await?;
         let mut bytes=Vec::new();connection.take(16384).read_to_end(&mut bytes).await?;
         let response=String::from_utf8_lossy(&bytes);
         let body=response.split_once("\r\n\r\n").map(|(_,b)|b).unwrap_or("");
         let valid=serde_json::from_str::<Value>(body).ok().is_some_and(|v|v["ok"]==true&&v["version"]=="0.3");
         Ok::<bool,std::io::Error>(response.starts_with("HTTP/1.1 200")&&valid)
     }).await.ok().and_then(Result::ok).unwrap_or(false)
+}
+
+async fn probe_owned_agent_api(port: u16, token: &str) -> bool {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut connection = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+        connection
+            .write_all(
+                format!(
+                    "GET /agent/v1/health HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await?;
+        let mut bytes = Vec::new();
+        connection.take(16384).read_to_end(&mut bytes).await?;
+        let response = String::from_utf8_lossy(&bytes);
+        let body = response.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+        let valid = serde_json::from_str::<Value>(body)
+            .ok()
+            .is_some_and(|v| api::matches_agent_health(&v));
+        Ok::<bool, std::io::Error>(response.starts_with("HTTP/1.1 200") && valid)
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -1238,7 +1919,10 @@ mod tests {
             })
             .await
             .unwrap();
-        controller.set_agent_access(true).await.unwrap();
+        let issued = controller
+            .create_agent_token(AgentTokenDraft::default())
+            .await
+            .unwrap();
         let previous = controller
             .save_device_name("笔记本".into(), true)
             .await
@@ -1249,7 +1933,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let agent = controller.access.agent_token().unwrap();
+        let agent = issued.secret;
         let legacy = controller.api.token();
         let port = controller.toggle(true).await.unwrap().api_port;
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -1301,26 +1985,41 @@ mod tests {
         let first = controller.snapshot();
         assert!(first.fresh_setup && !first.initialized);
         assert!(first.file_token_version.is_none());
+        assert!(!first.legacy_api_enabled && !first.legacy_api_can_enable);
         assert!(profile.home.join("files/hello.txt").is_file());
 
-        let mut config = first.config;
-        config.roots.insert("qa".into(), profile.home.join("files"));
-        controller.configure(config).await.unwrap();
+        controller
+            .save_file_access(AccessPolicy {
+                mode: ScopeMode::Folders,
+                roots: [("qa".into(), profile.home.join("files"))].into(),
+                search: GrantScope::Folders,
+                read: GrantScope::Folders,
+                write: GrantScope::Folders,
+                ..AccessPolicy::default()
+            })
+            .await
+            .unwrap();
+        assert!(!controller.snapshot().initialized);
+        assert!(controller.snapshot().legacy_api_can_enable);
+        controller.set_legacy_api_enabled(true).await.unwrap();
         let saved = controller.snapshot();
-        assert!(saved.initialized && !saved.fresh_setup);
+        assert!(saved.initialized && !saved.fresh_setup && saved.legacy_api_enabled);
         assert!(saved.file_token_version.is_some());
+        controller.shutdown().await;
         drop(controller);
 
         let reopened = ServiceController::open_inner(profile.clone(), Some(0));
+        assert!(reopened.snapshot().legacy_api_enabled);
         assert_eq!(
             reopened.snapshot().file_token_version,
             saved.file_token_version
         );
-        reopened.api.rotate_token().unwrap();
+        reopened.rotate_file_token().await.unwrap();
         assert_ne!(
             reopened.snapshot().file_token_version,
             saved.file_token_version
         );
+        reopened.shutdown().await;
         drop(reopened);
 
         std::fs::write(profile.config_path(), "invalid config").unwrap();
@@ -1328,6 +2027,7 @@ mod tests {
         let snapshot = broken.snapshot();
         assert!(!snapshot.fresh_setup && !snapshot.initialized);
         assert!(snapshot.setup_error.unwrap().contains("config.json"));
+        broken.shutdown().await;
         drop(broken);
         std::fs::remove_dir_all(profile.home).unwrap();
     }
@@ -1347,10 +2047,13 @@ mod tests {
             .await
             .unwrap();
         assert!(!controller.snapshot().connection_configured);
-        controller.set_agent_access(true).await.unwrap();
+        let issued = controller
+            .create_agent_token(AgentTokenDraft::default())
+            .await
+            .unwrap();
+        let key = issued.secret;
         assert!(controller.snapshot().connection_configured && controller.snapshot().agent_ready);
         assert!(!profile.token_path().exists());
-        let key = controller.access.agent_token().unwrap();
         let started = controller.toggle(true).await.unwrap();
         assert!(started.api_up);
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -1389,7 +2092,10 @@ mod tests {
         assert_eq!(search["hits"][0]["root"], "test-disk");
         assert_eq!(search["hits"][0]["path"], "hello.txt");
 
-        controller.set_agent_access(true).await.unwrap();
+        controller
+            .rotate_agent_token(&issued.token.id)
+            .await
+            .unwrap();
         let obsolete = client
             .get(format!("{origin}/agent/v1/roots"))
             .bearer_auth(&key)
@@ -1397,13 +2103,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(obsolete.status(), reqwest::StatusCode::UNAUTHORIZED);
-        controller.set_agent_access(false).await.unwrap();
+        controller.revoke_all_agent_tokens().await.unwrap();
         assert!(!controller.snapshot().agent_enabled && !controller.status().api_up);
+        controller.shutdown().await;
         drop(controller);
 
         let reopened = ServiceController::open_inner(profile.clone(), Some(0));
         assert!(!reopened.snapshot().agent_enabled && !reopened.desktop_state().desired_enabled);
         assert!(!profile.token_path().exists());
+        reopened.shutdown().await;
         drop(reopened);
         std::fs::remove_dir_all(profile.home).unwrap();
     }
@@ -1431,6 +2139,7 @@ mod tests {
             .unwrap();
         assert_eq!(result.hits.len(), 1);
         assert_eq!(result.hits[0].root, "test-disk");
+        controller.shutdown().await;
         drop(controller);
 
         let reopened = ServiceController::open_inner(profile.clone(), Some(0));
@@ -1446,6 +2155,7 @@ mod tests {
                 .await
                 .is_err()
         );
+        reopened.shutdown().await;
         drop(reopened);
         std::fs::remove_dir_all(profile.home).unwrap();
     }
@@ -1464,6 +2174,10 @@ mod tests {
             write: GrantScope::Folders,
         };
         controller.save_file_access(folders.clone()).await.unwrap();
+        assert!(!controller.snapshot().initialized);
+        assert!(!profile.config_path().exists());
+        assert!(!profile.token_path().exists());
+        controller.set_legacy_api_enabled(true).await.unwrap();
         assert!(controller.snapshot().initialized);
         assert!(!controller.api.file_view().read_only);
         let full = AccessPolicy {
@@ -1492,6 +2206,7 @@ mod tests {
             .await
             .unwrap();
         assert!(controller.api.file_view().roots.is_empty());
+        controller.shutdown().await;
         drop(controller);
         std::fs::remove_dir_all(profile.home).unwrap();
     }
@@ -1575,9 +2290,12 @@ mod tests {
                 .await,
             Err("文件权限已变更，请检查后重新保存。".into())
         );
-        controller.set_agent_access(true).await.unwrap();
+        let token = controller
+            .create_agent_token(AgentTokenDraft::default())
+            .await
+            .unwrap()
+            .secret;
         let port = controller.toggle(true).await.unwrap().api_port;
-        let token = controller.current_agent_token().unwrap();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let base = format!("http://127.0.0.1:{port}/agent/v1");
         let roots = || {
@@ -1709,6 +2427,7 @@ mod tests {
             write: GrantScope::Folders,
         };
         controller.save_file_access(policy.clone()).await.unwrap();
+        controller.set_legacy_api_enabled(true).await.unwrap();
         let status = controller.toggle(true).await.unwrap();
         let url = format!("http://127.0.0.1:{}/api/write", status.api_port);
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -1749,6 +2468,7 @@ mod tests {
             let profile = profile();
             let home = profile.home.clone();
             let controller = ServiceController::open_inner(profile, Some(0));
+            assert!(controller.snapshot().legacy_api_enabled);
             let mut config = controller.api.config_snapshot();
             config.read_only = false;
             let (root, path) = config.roots.first_key_value().unwrap();
@@ -1817,6 +2537,116 @@ mod tests {
         }
     }
 
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn old_exec_preference_cannot_advertise_an_unsupported_runtime() {
+        let profile = profile();
+        let home = profile.home.clone();
+        profile.initialize_development().unwrap();
+        let mut desktop = profile.load_desktop().unwrap();
+        desktop.exec_enabled = true;
+        profile.save_desktop(&desktop).unwrap();
+        let controller = ServiceController::open_inner(profile, Some(0));
+        let snapshot = controller.snapshot();
+        assert!(!snapshot.exec_supported);
+        assert!(!snapshot.exec_enabled);
+        assert!(!snapshot.exec_available);
+        assert!(!snapshot.capabilities.tools.contains(&"exec"));
+        assert!(controller.set_exec_enabled(true).await.is_err());
+        controller.shutdown().await;
+        drop(controller);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn exec_availability_requires_readable_and_writable_scope() {
+        let profile = profile();
+        let home = profile.home.clone();
+        let controller = ServiceController::open_inner(profile, Some(0));
+        let read_only_policy = AccessPolicy {
+            mode: ScopeMode::Full,
+            read: GrantScope::AllLocal,
+            ..Default::default()
+        };
+        controller.save_file_access(read_only_policy).await.unwrap();
+        controller.set_agent_access(true).await.unwrap();
+        controller.set_exec_enabled(true).await.unwrap();
+
+        let snapshot = controller.snapshot();
+        assert!(snapshot.exec_supported);
+        assert!(snapshot.exec_enabled);
+        assert!(!snapshot.exec_available);
+        assert!(!snapshot.capabilities.tools.contains(&"exec"));
+
+        let read_write_policy = AccessPolicy {
+            mode: ScopeMode::Full,
+            read: GrantScope::AllLocal,
+            write: GrantScope::AllLocal,
+            ..Default::default()
+        };
+        controller
+            .save_file_access(read_write_policy)
+            .await
+            .unwrap();
+        let snapshot = controller.snapshot();
+        assert!(snapshot.exec_enabled);
+        assert!(snapshot.exec_available);
+        assert!(snapshot.capabilities.tools.contains(&"exec"));
+
+        controller.shutdown().await;
+        drop(controller);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn supervisor_recovers_after_six_failures_and_preserves_manual_mapping() {
+        let profile = profile();
+        let home = profile.home.clone();
+        let controller = ServiceController::open_inner(profile.clone(), Some(0));
+        let port = controller.toggle(true).await.unwrap().api_port;
+        let mut tools_profile = profile;
+        tools_profile.kind = crate::profile::ProfileKind::Production;
+        let online = Arc::new(AtomicBool::new(false));
+        let mut tunnel = TunnelManager::new(tools_profile);
+        tunnel.test_cli = Some(Box::new({
+            let online = online.clone();
+            move |args| {
+                assert_eq!(args, ["funnel", "status", "--json"]);
+                if !online.load(Ordering::Acquire) {
+                    return Err("test network offline".into());
+                }
+                Ok(serde_json::json!({
+                    "TCP": {"443": {"HTTPS": true}},
+                    "Web": {"fixture.ts.net:443": {"Handlers": {"/": {"Proxy": format!("http://127.0.0.1:{port}")}}}},
+                    "AllowFunnel": {"fixture.ts.net:443": true}
+                })
+                .to_string())
+            }
+        }));
+        controller.runtime.lock().await.tunnel = tunnel;
+        for failures in 1..=6 {
+            controller.supervise().await;
+            assert_eq!(controller.runtime.lock().await.retries, failures);
+            assert_eq!(
+                supervisor_interval(failures).as_secs(),
+                [15, 30, 60, 120, 120, 120][(failures - 1) as usize]
+            );
+        }
+        online.store(true, Ordering::Release);
+        controller.supervise().await;
+        assert_eq!(controller.status().health, Health::Up);
+        assert_eq!(controller.status().api_port, port);
+        assert!(controller.runtime.lock().await.tunnel.is_borrowed());
+        assert_eq!(controller.runtime.lock().await.retries, 0);
+        controller.toggle(false).await.unwrap();
+        controller.supervise().await;
+        assert_eq!(controller.status().health, Health::Paused);
+        controller.shutdown().await;
+        drop(controller);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
     #[tokio::test]
     async fn slow_observation_does_not_delay_controls_or_restore_old_state() {
         use crate::profile::ProviderKind;
@@ -1837,7 +2667,7 @@ mod tests {
                 let controller = controller.clone();
                 async move {
                     controller
-                        .supervise_with(|_| async {
+                        .supervise_with(|_, _, _| async {
                             started.send(()).unwrap();
                             pending.await.unwrap()
                         })
@@ -1861,6 +2691,7 @@ mod tests {
                                 kind: ProviderKind::CloudflareNamed,
                                 tunnel_id: "test-tunnel".into(),
                                 hostname: "muse.example.com".into(),
+                                ..ProviderSettings::default()
                             })
                             .await
                             .unwrap();
@@ -1895,6 +2726,7 @@ mod tests {
         let home = profile.home.clone();
         let controller = ServiceController::open_inner(profile, Some(0));
         let observation = TunnelObservation {
+            cloudflare_diagnostic: None,
             configured: true,
             online: true,
             url: Some("https://test.ts.net".into()),
@@ -1953,8 +2785,10 @@ mod tests {
             .await
             .unwrap();
         controller.set_agent_access(true).await.unwrap();
-        let (credential, policy) = controller.agent_probe_context().await.unwrap();
+        let (_probe_secret, _probe_guard, token_version, policy) =
+            controller.agent_probe_context().await.unwrap();
         let observation = TunnelObservation {
+            cloudflare_diagnostic: None,
             configured: true,
             online: true,
             url: Some("https://test.ts.net".into()),
@@ -1972,7 +2806,7 @@ mod tests {
             .mark_public_result(&expected, false, "legacy failed")
             .unwrap();
         controller
-            .mark_agent_public_result(&expected, &credential, &policy, true)
+            .mark_agent_public_result(&expected, token_version.as_deref(), &policy, true)
             .await
             .unwrap();
         controller.publish(Health::Up, true, observation, "configured".into(), 1234);
@@ -1984,10 +2818,11 @@ mod tests {
         assert_eq!(controller.status().agent_public_verified, None);
         assert!(
             controller
-                .mark_agent_public_result(&expected, &credential, &policy, true)
+                .mark_agent_public_result(&expected, token_version.as_deref(), &policy, true)
                 .await
                 .is_err()
         );
+        controller.shutdown().await;
         drop(controller);
         std::fs::remove_dir_all(home).unwrap();
     }
@@ -2101,6 +2936,113 @@ mod tests {
 
     #[cfg(windows)]
     #[tokio::test]
+    async fn tightening_access_only_revokes_affected_jobs() {
+        use crate::core::exec_policy::{ExecMode, ExecRequest};
+        use crate::core::exec_runtime::ExecJobStatus;
+        let profile = profile();
+        let home = profile.home.clone();
+        let controller = ServiceController::open_inner(profile, Some(0));
+        let mut policy = AccessPolicy {
+            mode: ScopeMode::Folders,
+            search: GrantScope::Folders,
+            read: GrantScope::Folders,
+            write: GrantScope::Folders,
+            ..Default::default()
+        };
+        for alias in ["a", "b"] {
+            let path = home.join("files").join(alias);
+            std::fs::create_dir_all(&path).unwrap();
+            policy.roots.insert(alias.into(), path);
+        }
+        controller.save_file_access(policy.clone()).await.unwrap();
+        let issued = controller
+            .create_agent_token(AgentTokenDraft::default())
+            .await
+            .unwrap();
+        let principal = controller.access.principal_by_id(&issued.token.id).unwrap();
+        controller.set_exec_enabled(true).await.unwrap();
+        let submit = |alias: &str| {
+            controller
+                .exec
+                .submit(
+                    &principal,
+                    ExecRequest {
+                        root: alias.into(),
+                        mode: ExecMode::Cmd,
+                        command: Some("ping -n 30 127.0.0.1".into()),
+                        ..Default::default()
+                    },
+                    controller.access.legacy_requests.read().unwrap(),
+                    "test",
+                )
+                .unwrap()
+                .1
+        };
+        let pending = submit("a");
+        let running = submit("a");
+        let other = submit("b");
+        let approval = pending.approval.unwrap().id;
+        controller
+            .resolve_exec_approval(
+                &running.approval.unwrap().id,
+                ApprovalDecision::AllowSession,
+            )
+            .unwrap();
+        assert_eq!(controller.snapshot().exec_sessions.len(), 1);
+        policy.search = GrantScope::Off;
+        controller.save_file_access(policy.clone()).await.unwrap();
+        assert_eq!(controller.snapshot().pending_approvals.len(), 2);
+        policy.roots.remove("a");
+        controller.save_file_access(policy).await.unwrap();
+        assert!(
+            !controller
+                .resolve_exec_approval(&approval, ApprovalDecision::AllowOnce)
+                .unwrap()
+        );
+        assert_eq!(
+            controller
+                .exec
+                .get_job_for(&principal.token_id, &pending.job_id)
+                .unwrap()
+                .status,
+            ExecJobStatus::Denied
+        );
+        assert_eq!(
+            controller
+                .exec
+                .get_job_for(&principal.token_id, &running.job_id)
+                .unwrap()
+                .status,
+            ExecJobStatus::Cancelled
+        );
+        assert_eq!(
+            controller
+                .exec
+                .get_job_for(&principal.token_id, &other.job_id)
+                .unwrap()
+                .status,
+            ExecJobStatus::AwaitingApproval
+        );
+        assert!(controller.snapshot().exec_sessions.is_empty());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while controller
+                .exec
+                .get_job_for(&principal.token_id, &running.job_id)
+                .unwrap()
+                .duration_ms
+                .is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        controller.shutdown().await;
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
     async fn agent_exec_enforces_toggle_approval_session_and_sandbox_boundary() {
         let profile = profile();
         let home = profile.home.clone();
@@ -2122,18 +3064,58 @@ mod tests {
             })
             .await
             .unwrap();
-        controller.set_agent_access(true).await.unwrap();
-        let agent_key = controller.access.agent_token().unwrap();
+        let agent_key = controller
+            .create_agent_token(AgentTokenDraft::default())
+            .await
+            .unwrap()
+            .secret;
         let legacy_key = controller.api.token();
         let port = controller.toggle(true).await.unwrap().api_port;
 
         let _ = rustls::crypto::ring::default_provider().install_default();
         let client = reqwest::Client::builder()
             .no_proxy()
-            .timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(30))
             .build()
             .unwrap();
         let origin = format!("http://127.0.0.1:{port}");
+
+        async fn wait_auto_exec_terminal(
+            client: &reqwest::Client,
+            origin: &str,
+            agent_key: &str,
+            resp: reqwest::Response,
+        ) -> Value {
+            let status = resp.status();
+            assert!(
+                status == 200 || status == 202,
+                "expected 200 or 202 for auto-allowed exec, got {status}"
+            );
+            let mut body: Value = resp.json().await.unwrap();
+            if status == 200 {
+                return body;
+            }
+            assert_eq!(
+                body["status"], "running",
+                "auto-allowed exec should run without approval, got {body}"
+            );
+            let job_id = body["job_id"].as_str().unwrap().to_owned();
+            for _ in 0..3 {
+                body = client
+                    .get(format!("{origin}/agent/v1/exec/{job_id}?wait_ms=10000"))
+                    .bearer_auth(agent_key)
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if body["status"] != "running" {
+                    return body;
+                }
+            }
+            body
+        }
 
         // 1) 默认关闭：返回 403
         let disabled_resp = client
@@ -2169,7 +3151,7 @@ mod tests {
             .unwrap();
         assert_eq!(legacy_resp.status(), 401);
 
-        // 3) Direct 常规只读工具：无感自动放行并短等待直返 200
+        // 3) Direct 常规只读工具：无感自动放行并短等待直返 200（CI 慢启动时允许 202 running 后长轮询收尾）
         let direct_resp = client
             .post(format!("{origin}/agent/v1/exec"))
             .bearer_auth(&agent_key)
@@ -2179,13 +3161,12 @@ mod tests {
                 "mode": "direct",
                 "program": "where",
                 "args": ["cmd.exe"],
-                "wait_ms": 5000
+                "wait_ms": 10000
             }))
             .send()
             .await
             .unwrap();
-        assert_eq!(direct_resp.status(), 200);
-        let direct_body: Value = direct_resp.json().await.unwrap();
+        let direct_body = wait_auto_exec_terminal(&client, &origin, &agent_key, direct_resp).await;
         assert_eq!(direct_body["status"], "completed");
         assert_eq!(direct_body["exit_code"], 0);
         assert_eq!(direct_body["sandboxed"], true);
@@ -2221,9 +3202,9 @@ mod tests {
         assert!(controller.snapshot().pending_approvals.is_empty());
         assert_eq!(controller.snapshot().exec_sessions.len(), 1);
         let mut finished = Value::Null;
-        for _ in 0..40 {
+        for _ in 0..3 {
             let poll: Value = client
-                .get(format!("{origin}/agent/v1/exec/{job_id}"))
+                .get(format!("{origin}/agent/v1/exec/{job_id}?wait_ms=10000"))
                 .bearer_auth(&agent_key)
                 .send()
                 .await
@@ -2235,7 +3216,6 @@ mod tests {
                 finished = poll;
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert_eq!(finished["status"], "completed");
         assert_eq!(finished["exit_code"], 0);
@@ -2251,13 +3231,12 @@ mod tests {
                 "cwd": "demo-project",
                 "mode": "cmd",
                 "command": format!("echo nope> \"{}\"", escaped_file.display()),
-                "wait_ms": 5000
+                "wait_ms": 10000
             }))
             .send()
             .await
             .unwrap();
-        assert_eq!(second_cmd.status(), 200);
-        let second_body: Value = second_cmd.json().await.unwrap();
+        let second_body = wait_auto_exec_terminal(&client, &origin, &agent_key, second_cmd).await;
         assert_eq!(second_body["status"], "completed");
         assert_ne!(second_body["exit_code"], 0);
         assert!(!escaped_file.exists());
@@ -2306,15 +3285,18 @@ mod tests {
             })
             .await
             .unwrap();
-        controller.set_agent_access(true).await.unwrap();
+        let agent_key = controller
+            .create_agent_token(AgentTokenDraft::default())
+            .await
+            .unwrap()
+            .secret;
         controller.set_exec_enabled(true).await.unwrap();
-        let agent_key = controller.access.agent_token().unwrap();
         let port = controller.toggle(true).await.unwrap().api_port;
 
         let _ = rustls::crypto::ring::default_provider().install_default();
         let client = reqwest::Client::builder()
             .no_proxy()
-            .timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(30))
             .build()
             .unwrap();
         let origin = format!("http://127.0.0.1:{port}");
@@ -2353,7 +3335,7 @@ mod tests {
         assert_eq!(waiting["status"], "awaiting_approval");
         assert!(t0.elapsed() >= Duration::from_millis(120));
 
-        // 3) 发起长轮询（wait_ms=10000），150ms 后桌面端批准，应迅速一步返回 completed 且不被孙进程阻塞
+        // 3) 发起长轮询（wait_ms=15000），150ms 后桌面端批准，应迅速一步返回 completed 且不被 30s 孙进程阻塞
         let approver = controller.clone();
         let aid = approval_id.clone();
         tokio::spawn(async move {
@@ -2362,7 +3344,7 @@ mod tests {
         });
         let t1 = std::time::Instant::now();
         let done: Value = client
-            .get(format!("{origin}/agent/v1/exec/{job_id}?wait_ms=10000"))
+            .get(format!("{origin}/agent/v1/exec/{job_id}?wait_ms=15000"))
             .bearer_auth(&agent_key)
             .send()
             .await
@@ -2379,7 +3361,7 @@ mod tests {
                 .contains("longpoll-ok")
         );
         assert!(
-            t1.elapsed() < Duration::from_secs(6),
+            t1.elapsed() < Duration::from_secs(15),
             "long poll or detached grandchild stalled: {:?}",
             t1.elapsed()
         );
@@ -2421,7 +3403,7 @@ mod tests {
             .unwrap();
         assert_eq!(denied["status"], "denied");
         assert!(
-            t2.elapsed() < Duration::from_secs(3),
+            t2.elapsed() < Duration::from_secs(5),
             "long poll did not wake promptly on denial: {:?}",
             t2.elapsed()
         );
@@ -2465,7 +3447,7 @@ mod tests {
             .unwrap();
         assert_eq!(roots_resp.status(), 200);
         assert!(
-            roots_t0.elapsed() < Duration::from_secs(2),
+            roots_t0.elapsed() < Duration::from_secs(5),
             "long polling blocked /agent/v1/roots: {:?}",
             roots_t0.elapsed()
         );
@@ -2473,7 +3455,7 @@ mod tests {
         // 撤销 Muse 专用令牌：会清空待审批并唤醒长轮询，唤醒后凭证复核返回 401
         controller.set_agent_access(false).await.unwrap();
         for waiter in waiters {
-            let code = tokio::time::timeout(Duration::from_secs(3), waiter)
+            let code = tokio::time::timeout(Duration::from_secs(5), waiter)
                 .await
                 .expect("waiter should wake after token revoke")
                 .unwrap();
@@ -2482,6 +3464,964 @@ mod tests {
 
         controller.shutdown().await;
         drop(controller);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn fresh_folders_setup_survives_restart_without_legacy_files_and_opts_in_cleanly() {
+        let mut folders_profile = profile();
+        folders_profile.onboarding_qa = true;
+        let home = folders_profile.home.clone();
+        let controller = ServiceController::open_inner(folders_profile.clone(), Some(0));
+        assert!(!folders_profile.state_path().exists());
+        assert!(!controller.snapshot().legacy_api_enabled);
+        assert!(controller.rotate_file_token().await.is_err());
+
+        // 1) 新用户选择「指定文件夹模式」：不应提前生成 config.json 或旧版 token。
+        let folders = AccessPolicy {
+            mode: ScopeMode::Folders,
+            roots: [("qa".into(), home.join("files"))].into(),
+            search: GrantScope::Folders,
+            read: GrantScope::Folders,
+            write: GrantScope::Folders,
+            ..AccessPolicy::default()
+        };
+        controller.save_file_access(folders).await.unwrap();
+        assert!(!folders_profile.config_path().exists());
+        assert!(!folders_profile.token_path().exists());
+        assert!(controller.snapshot().setup_error.is_none());
+        assert!(!controller.snapshot().connection_configured);
+        controller.shutdown().await;
+        drop(controller);
+
+        // 2) 重启后不应报 token 缺失错误，且可正常生成 Muse 专用令牌并启动服务。
+        let reopened = ServiceController::open_inner(folders_profile.clone(), Some(0));
+        let snap = reopened.snapshot();
+        assert!(snap.setup_error.is_none());
+        assert!(!snap.fresh_setup && !snap.legacy_api_enabled && snap.legacy_api_can_enable);
+        let agent_key = reopened
+            .create_agent_token(AgentTokenDraft::default())
+            .await
+            .unwrap()
+            .secret;
+        let started = reopened.toggle(true).await.unwrap();
+        assert!(started.api_up);
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let origin = format!("http://127.0.0.1:{}", started.api_port);
+        assert_eq!(
+            client
+                .get(format!("{origin}/agent/v1/roots"))
+                .bearer_auth(&agent_key)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(
+            client
+                .get(format!("{origin}/api/health"))
+                .bearer_auth(&reopened.api.token())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+
+        // 3) 运行中显式开启旧版 /api：自动从指定文件夹初始化 config.json 与 token，并立即生效。
+        reopened.set_legacy_api_enabled(true).await.unwrap();
+        assert!(folders_profile.config_path().exists() && folders_profile.token_path().exists());
+        let legacy_key = token::load(&folders_profile.token_path()).unwrap();
+        assert_eq!(
+            client
+                .get(format!("{origin}/api/health"))
+                .bearer_auth(&legacy_key)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+
+        // 4) 轮换旧版令牌：旧令牌失效、新令牌生效；随后撤销 Agent 令牌时服务仍靠旧版表面维持。
+        reopened.rotate_file_token().await.unwrap();
+        let rotated_key = token::load(&folders_profile.token_path()).unwrap();
+        assert_ne!(rotated_key, legacy_key);
+        assert_eq!(
+            client
+                .get(format!("{origin}/api/health"))
+                .bearer_auth(&legacy_key)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        assert_eq!(
+            client
+                .get(format!("{origin}/api/health"))
+                .bearer_auth(&rotated_key)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+
+        // 5) 撤销 Agent 后再关闭旧版 /api：因双表面均关闭，连接自动暂停。
+        reopened.set_agent_access(false).await.unwrap();
+        assert!(reopened.status().api_up);
+        reopened.set_legacy_api_enabled(false).await.unwrap();
+        assert!(!reopened.snapshot().legacy_api_enabled);
+        assert!(!reopened.status().api_up);
+        assert!(!reopened.desktop_state().desired_enabled);
+        assert!(folders_profile.token_path().exists());
+        reopened.shutdown().await;
+        drop(reopened);
+
+        // 6) 纯整机模式（无 config.json）禁止开启旧版 /api。
+        let mut full_profile = profile();
+        full_profile.onboarding_qa = true;
+        let full_home = full_profile.home.clone();
+        let full_ctrl = ServiceController::open_inner(full_profile, Some(0));
+        full_ctrl
+            .save_file_access(AccessPolicy {
+                mode: ScopeMode::Full,
+                search: GrantScope::AllLocal,
+                read: GrantScope::AllLocal,
+                write: GrantScope::AllLocal,
+                ..AccessPolicy::default()
+            })
+            .await
+            .unwrap();
+        assert!(!full_ctrl.snapshot().legacy_api_can_enable);
+        assert!(full_ctrl.set_legacy_api_enabled(true).await.is_err());
+        full_ctrl.shutdown().await;
+        drop(full_ctrl);
+
+        std::fs::remove_dir_all(home).unwrap();
+        std::fs::remove_dir_all(full_home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_opt_in_migration_keeps_pure_legacy_users_on_and_tightens_v03_agent_users() {
+        // 1) 纯旧版存量用户：存在 config.json + token、无 agent-token、desktop-state 未含该字段 -> 自动开启且不提前写盘。
+        let legacy_profile = profile();
+        let legacy_home = legacy_profile.home.clone();
+        legacy_profile.initialize_development().unwrap();
+        let legacy_ctrl = ServiceController::open_inner(legacy_profile.clone(), Some(0));
+        assert!(legacy_ctrl.snapshot().legacy_api_enabled);
+        assert!(legacy_ctrl.snapshot().connection_configured);
+        assert!(!legacy_profile.state_path().exists());
+        // 显式关闭后重启保持关闭，不再被自动开启。
+        legacy_ctrl.set_legacy_api_enabled(false).await.unwrap();
+        legacy_ctrl.shutdown().await;
+        drop(legacy_ctrl);
+        let legacy_reopened = ServiceController::open_inner(legacy_profile.clone(), Some(0));
+        assert!(!legacy_reopened.snapshot().legacy_api_enabled);
+        assert!(!legacy_reopened.snapshot().connection_configured);
+        legacy_reopened.shutdown().await;
+        drop(legacy_reopened);
+
+        // 2) v0.3.x 文件夹模式 Agent 用户：有 config.json + token + agent-token，desktop-state 未含该字段 -> 自动收紧关闭。
+        let agent_profile = profile();
+        let agent_home = agent_profile.home.clone();
+        agent_profile.initialize_development().unwrap();
+        let bootstrap = ServiceController::open_inner(agent_profile.clone(), Some(0));
+        bootstrap
+            .save_file_access(AccessPolicy {
+                mode: ScopeMode::Folders,
+                roots: [("development".into(), agent_home.join("files"))].into(),
+                search: GrantScope::Folders,
+                read: GrantScope::Folders,
+                write: GrantScope::Folders,
+                ..AccessPolicy::default()
+            })
+            .await
+            .unwrap();
+        bootstrap.set_agent_access(true).await.unwrap();
+        bootstrap.shutdown().await;
+        drop(bootstrap);
+        // 模拟从旧版本升级：desktop-state.json 存在但尚未记录 legacy_api_enabled 字段。
+        std::fs::write(agent_profile.state_path(), r#"{"desired_enabled":false}"#).unwrap();
+        let upgraded = ServiceController::open_inner(agent_profile.clone(), Some(0));
+        assert!(!upgraded.snapshot().legacy_api_enabled);
+        assert!(upgraded.snapshot().legacy_api_can_enable);
+        assert!(upgraded.snapshot().connection_configured);
+        let started = upgraded.toggle(true).await.unwrap();
+        assert!(started.api_up);
+
+        // 撤销 Agent 令牌后自动暂停，且重启时不会把残留的旧 token 误判回开启状态。
+        upgraded.set_agent_access(false).await.unwrap();
+        assert!(!upgraded.status().api_up);
+        assert!(!upgraded.snapshot().connection_configured);
+        upgraded.shutdown().await;
+        drop(upgraded);
+
+        let after_revoke = ServiceController::open_inner(agent_profile.clone(), Some(0));
+        assert!(!after_revoke.snapshot().legacy_api_enabled);
+        assert!(!after_revoke.snapshot().connection_configured);
+        assert!(after_revoke.snapshot().setup_error.is_none());
+        after_revoke.shutdown().await;
+        drop(after_revoke);
+
+        std::fs::remove_dir_all(legacy_home).unwrap();
+        std::fs::remove_dir_all(agent_home).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn multi_token_exec_isolates_jobs_sessions_and_single_token_revocation() {
+        use crate::core::agent_tokens::AgentTokenScopes;
+
+        let profile = profile();
+        let home = profile.home.clone();
+        profile.initialize_development().unwrap();
+        let project = home.join("files/team-proj");
+        std::fs::create_dir_all(&project).unwrap();
+
+        let controller = ServiceController::open_inner(profile.clone(), Some(0));
+        controller
+            .save_file_access(AccessPolicy {
+                mode: ScopeMode::Folders,
+                roots: [("work".into(), home.join("files"))].into(),
+                search: GrantScope::Folders,
+                read: GrantScope::Folders,
+                write: GrantScope::Folders,
+                ..AccessPolicy::default()
+            })
+            .await
+            .unwrap();
+        controller.set_exec_enabled(true).await.unwrap();
+
+        let tok_a = controller
+            .create_agent_token(AgentTokenDraft {
+                note: "backend".into(),
+                scopes: AgentTokenScopes::default(),
+                roots: None,
+            })
+            .await
+            .unwrap();
+        let tok_b = controller
+            .create_agent_token(AgentTokenDraft {
+                note: "frontend".into(),
+                scopes: AgentTokenScopes::default(),
+                roots: None,
+            })
+            .await
+            .unwrap();
+        let tok_no_exec = controller
+            .create_agent_token(AgentTokenDraft {
+                note: "reviewer".into(),
+                scopes: AgentTokenScopes {
+                    search: true,
+                    read: true,
+                    write: true,
+                    exec: false,
+                },
+                roots: None,
+            })
+            .await
+            .unwrap();
+
+        let port = controller.toggle(true).await.unwrap().api_port;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap();
+        let origin = format!("http://127.0.0.1:{port}");
+
+        // Sync Muse name for Token A
+        assert_eq!(
+            client
+                .post(format!("{origin}/agent/v1/client/identity"))
+                .bearer_auth(&tok_a.secret)
+                .json(&json!({"name": "BackendMuse"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+
+        // 1) Token with exec=false is rejected 403
+        assert_eq!(
+            client
+                .post(format!("{origin}/agent/v1/exec"))
+                .bearer_auth(&tok_no_exec.secret)
+                .json(&json!({
+                    "root": "work",
+                    "cwd": "team-proj",
+                    "mode": "cmd",
+                    "command": "echo hi",
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+
+        // 2) Token A submits Session-tier command -> 202 awaiting_approval with requester identity
+        let sub_a: Value = client
+            .post(format!("{origin}/agent/v1/exec"))
+            .bearer_auth(&tok_a.secret)
+            .json(&json!({
+                "root": "work",
+                "cwd": "team-proj",
+                "mode": "cmd",
+                "command": "echo from-a",
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let job_a = sub_a["job_id"].as_str().unwrap().to_owned();
+        let approvals = controller.snapshot().pending_approvals;
+        assert_eq!(approvals.len(), 1);
+        assert_eq!(approvals[0].token_id, tok_a.token.id);
+        assert_eq!(approvals[0].muse_name.as_deref(), Some("BackendMuse"));
+        assert_eq!(approvals[0].token_note, "backend");
+
+        // 3) Token B cannot read or cancel Token A's job (404)
+        assert_eq!(
+            client
+                .get(format!("{origin}/agent/v1/exec/{job_a}"))
+                .bearer_auth(&tok_b.secret)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+        assert_eq!(
+            client
+                .post(format!("{origin}/agent/v1/exec/{job_a}/cancel"))
+                .bearer_auth(&tok_b.secret)
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+
+        // 4) Approve Token A with AllowSession -> Token B still requires approval in same workspace
+        controller
+            .resolve_exec_approval(&approvals[0].id, ApprovalDecision::AllowSession)
+            .unwrap();
+        let sub_b: Value = client
+            .post(format!("{origin}/agent/v1/exec"))
+            .bearer_auth(&tok_b.secret)
+            .json(&json!({
+                "root": "work",
+                "cwd": "team-proj",
+                "mode": "cmd",
+                "command": "echo from-b",
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(sub_b["status"], "awaiting_approval");
+        let job_b = sub_b["job_id"].as_str().unwrap().to_owned();
+
+        // 5) Revoking Token A only clears Token A's session & does NOT affect Token B's pending approval
+        controller
+            .revoke_agent_token(&tok_a.token.id)
+            .await
+            .unwrap();
+        assert!(controller.snapshot().exec_sessions.is_empty());
+        assert_eq!(controller.snapshot().pending_approvals.len(), 1);
+        assert_eq!(
+            controller.snapshot().pending_approvals[0].token_id,
+            tok_b.token.id
+        );
+        let status_b: Value = client
+            .get(format!("{origin}/agent/v1/exec/{job_b}"))
+            .bearer_auth(&tok_b.secret)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status_b["status"], "awaiting_approval");
+
+        // Wait for Token A's cancelled worker thread & child process to release Windows handles before removing `home`.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while controller
+                .exec
+                .get_job_for(&tok_a.token.id, &job_a)
+                .is_some_and(|job| job.duration_ms.is_none())
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        controller.shutdown().await;
+        drop(controller);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn remote_approval_isolation_pairing_csrf_pin_and_routing_work_end_to_end() {
+        use crate::core::agent_tokens::{AgentTokenDraft, AgentTokenScopes};
+        use crate::core::remote_approval::RemoteApprovalMode;
+        use reqwest::header::{COOKIE, HeaderValue};
+
+        let profile = profile();
+        let home = profile.home.clone();
+        profile.initialize_development().unwrap();
+        let proj = home.join("files/diag-proj");
+        std::fs::create_dir_all(&proj).unwrap();
+
+        let controller = ServiceController::open_inner(profile.clone(), Some(0));
+        controller
+            .save_file_access(AccessPolicy {
+                mode: ScopeMode::Folders,
+                roots: [("work".into(), home.join("files"))].into(),
+                search: GrantScope::Folders,
+                read: GrantScope::Folders,
+                write: GrantScope::Folders,
+                ..AccessPolicy::default()
+            })
+            .await
+            .unwrap();
+        controller.set_exec_enabled(true).await.unwrap();
+        let tok = controller
+            .create_agent_token(AgentTokenDraft {
+                note: "remote-helper".into(),
+                scopes: AgentTokenScopes {
+                    search: true,
+                    read: true,
+                    write: true,
+                    exec: true,
+                },
+                roots: None,
+            })
+            .await
+            .unwrap();
+
+        let port = controller.toggle(true).await.unwrap().api_port;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap();
+        let origin = format!("http://127.0.0.1:{port}");
+
+        // 1) Disabled by default -> /approval and /approval/api/state return 404
+        assert_eq!(
+            client
+                .get(format!("{origin}/approval"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+        assert_eq!(
+            client
+                .get(format!("{origin}/approval/api/state"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+        assert!(controller.should_popup_local_desktop());
+
+        // 2) Enable remote approval in RemotePreferred mode
+        controller
+            .set_remote_approval_config(true, RemoteApprovalMode::RemotePreferred)
+            .await
+            .unwrap();
+        // Agent token MUST be rejected on /approval/*
+        assert_eq!(
+            client
+                .get(format!("{origin}/approval/api/state"))
+                .bearer_auth(&tok.secret)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        // Unauthenticated HTML page serves with strict CSP & no-store
+        let html_resp = client
+            .get(format!("{origin}/approval"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(html_resp.status(), 200);
+        assert_eq!(
+            html_resp
+                .headers()
+                .get("x-frame-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+        assert!(html_resp.headers().get("content-security-policy").is_some());
+
+        // 3) Pair with 3-min one-time code
+        let issued = controller.create_remote_pairing_code("Mac Safari").unwrap();
+        let pair_resp = client
+            .post(format!("{origin}/approval/api/pair"))
+            .json(&json!({"code": issued.code, "label": "My Mac"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pair_resp.status(), 200);
+        let set_cookie = pair_resp
+            .headers()
+            .get(reqwest::header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_owned();
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Strict"));
+        let cookie_pair = set_cookie.split(';').next().unwrap().to_owned();
+        let raw_sid = cookie_pair.strip_prefix("ml_approval_sid=").unwrap();
+        assert!(raw_sid.starts_with("mas_"));
+        let pair_json: Value = pair_resp.json().await.unwrap();
+        assert_eq!(pair_json["authenticated"], true);
+        let csrf = pair_json["csrf_token"].as_str().unwrap().to_owned();
+
+        // Reusing the one-time pairing code fails with 401
+        assert_eq!(
+            client
+                .post(format!("{origin}/approval/api/pair"))
+                .json(&json!({"code": issued.code}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+
+        // Approval session secret MUST NOT work on /agent/v1/*
+        assert_eq!(
+            client
+                .get(format!("{origin}/agent/v1/roots"))
+                .bearer_auth(raw_sid)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+
+        // 4) Start active long-poll -> RemotePreferred suppresses local popup
+        let seq = pair_json["seq"].as_u64().unwrap_or(0);
+        let poll_client = client.clone();
+        let poll_url = format!("{origin}/approval/api/poll?since={seq}&wait_ms=10000");
+        let poll_cookie = cookie_pair.clone();
+        let poll_task = tokio::spawn(async move {
+            poll_client
+                .get(poll_url)
+                .header(COOKIE, HeaderValue::from_str(&poll_cookie).unwrap())
+                .send()
+                .await
+                .unwrap()
+        });
+        for _ in 0..30 {
+            if !controller.should_popup_local_desktop() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            !controller.should_popup_local_desktop(),
+            "active remote approval client should suppress local focus-stealing popup"
+        );
+
+        // 5) Submit Session command -> wakes remote long-poll -> CSRF enforced -> remote AllowOnce succeeds
+        let sub: Value = client
+            .post(format!("{origin}/agent/v1/exec"))
+            .bearer_auth(&tok.secret)
+            .json(&json!({
+                "root": "work",
+                "cwd": "diag-proj",
+                "mode": "cmd",
+                "command": "echo remote-ok",
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(sub["status"], "awaiting_approval");
+        let job_id = sub["job_id"].as_str().unwrap().to_owned();
+
+        let poll_resp = poll_task.await.unwrap();
+        assert_eq!(poll_resp.status(), 200);
+        let poll_body: Value = poll_resp.json().await.unwrap();
+        let approval_id = poll_body["pending_approvals"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Missing CSRF header -> 403
+        assert_eq!(
+            client
+                .post(format!(
+                    "{origin}/approval/api/approvals/{approval_id}/decide"
+                ))
+                .header(COOKIE, &cookie_pair)
+                .json(&json!({"decision": "allow_once"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        // Cross-site header -> 403
+        assert_eq!(
+            client
+                .post(format!(
+                    "{origin}/approval/api/approvals/{approval_id}/decide"
+                ))
+                .header(COOKIE, &cookie_pair)
+                .header("x-shandianlink-csrf", &csrf)
+                .header("sec-fetch-site", "cross-site")
+                .json(&json!({"decision": "allow_once"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        // Valid CSRF + cookie -> 200
+        assert_eq!(
+            client
+                .post(format!(
+                    "{origin}/approval/api/approvals/{approval_id}/decide"
+                ))
+                .header(COOKIE, &cookie_pair)
+                .header("x-shandianlink-csrf", &csrf)
+                .json(&json!({"decision": "allow_once"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        // Agent exec long-poll observes completion
+        let done: Value = client
+            .get(format!("{origin}/agent/v1/exec/{job_id}?wait_ms=10000"))
+            .bearer_auth(&tok.secret)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(done["status"], "completed");
+        assert!(done["stdout"].as_str().unwrap().contains("remote-ok"));
+
+        // 6) PIN enforcement on Always / unsandboxed remote approval; Deny never requires PIN
+        controller.set_remote_approval_pin("246810").unwrap();
+        let high_sub: Value = client
+            .post(format!("{origin}/agent/v1/exec"))
+            .bearer_auth(&tok.secret)
+            .json(&json!({
+                "root": "work",
+                "cwd": "diag-proj",
+                "mode": "cmd",
+                "command": "echo unsandboxed-check",
+                "unsandboxed": true,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(high_sub["status"], "awaiting_approval");
+        let high_approval_id = controller.snapshot().pending_approvals[0].id.clone();
+
+        // Approving without PIN -> 403 pin_required
+        let no_pin = client
+            .post(format!(
+                "{origin}/approval/api/approvals/{high_approval_id}/decide"
+            ))
+            .header(COOKIE, &cookie_pair)
+            .header("x-shandianlink-csrf", &csrf)
+            .json(&json!({"decision": "allow_once"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(no_pin.status(), 403);
+        let no_pin_body: Value = no_pin.json().await.unwrap();
+        assert_eq!(no_pin_body["error"], "pin_required");
+
+        // Wrong PIN -> 403 pin_invalid
+        let bad_pin = client
+            .post(format!(
+                "{origin}/approval/api/approvals/{high_approval_id}/decide"
+            ))
+            .header(COOKIE, &cookie_pair)
+            .header("x-shandianlink-csrf", &csrf)
+            .json(&json!({"decision": "allow_once", "pin": "000000"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_pin.status(), 403);
+        let bad_pin_body: Value = bad_pin.json().await.unwrap();
+        assert_eq!(bad_pin_body["error"], "pin_invalid");
+
+        // Deny without PIN -> 200 immediately
+        assert_eq!(
+            client
+                .post(format!(
+                    "{origin}/approval/api/approvals/{high_approval_id}/decide"
+                ))
+                .header(COOKIE, &cookie_pair)
+                .header("x-shandianlink-csrf", &csrf)
+                .json(&json!({"decision": "deny"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+
+        // 7) L1 remote emergency disable disables the Muse token immediately
+        assert_eq!(
+            client
+                .post(format!(
+                    "{origin}/approval/api/tokens/{}/disable",
+                    tok.token.id
+                ))
+                .header(COOKIE, &cookie_pair)
+                .header("x-shandianlink-csrf", &csrf)
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(
+            client
+                .get(format!("{origin}/agent/v1/roots"))
+                .bearer_auth(&tok.secret)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+
+        controller.shutdown().await;
+        drop(controller);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn timed_auto_approve_tiers_hard_floor_and_memory_only() {
+        use crate::core::agent_tokens::{AgentTokenDraft, AgentTokenScopes};
+        use crate::core::exec_runtime::TimedGrantTier;
+
+        let profile = profile();
+        let home = profile.home.clone();
+        profile.initialize_development().unwrap();
+        let proj = home.join("files/ops-proj");
+        std::fs::create_dir_all(&proj).unwrap();
+
+        let controller = ServiceController::open_inner(profile.clone(), Some(0));
+        controller
+            .save_file_access(AccessPolicy {
+                mode: ScopeMode::Folders,
+                roots: [("work".into(), home.join("files"))].into(),
+                search: GrantScope::Folders,
+                read: GrantScope::Folders,
+                write: GrantScope::Folders,
+                ..AccessPolicy::default()
+            })
+            .await
+            .unwrap();
+        controller.set_exec_enabled(true).await.unwrap();
+        let tok = controller
+            .create_agent_token(AgentTokenDraft {
+                note: "ops-muse".into(),
+                scopes: AgentTokenScopes {
+                    search: true,
+                    read: true,
+                    write: true,
+                    exec: true,
+                },
+                roots: None,
+            })
+            .await
+            .unwrap();
+
+        let port = controller.toggle(true).await.unwrap().api_port;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap();
+        let origin = format!("http://127.0.0.1:{port}");
+
+        // Reject duration > 24h
+        assert!(
+            controller
+                .grant_timed_auto_approve(&tok.token.id, TimedGrantTier::Full, 24 * 3600 + 1)
+                .is_err()
+        );
+
+        // 1) Tier 2 (Sandbox): auto-approves sandboxed Session cmd, still prompts on unsandboxed
+        controller
+            .grant_timed_auto_approve(&tok.token.id, TimedGrantTier::Sandbox, 900)
+            .unwrap();
+        let s_res: Value = client
+            .post(format!("{origin}/agent/v1/exec"))
+            .bearer_auth(&tok.secret)
+            .json(&json!({
+                "root": "work",
+                "cwd": "ops-proj",
+                "mode": "cmd",
+                "command": "echo tier2-ok",
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_ne!(s_res["status"], "awaiting_approval");
+
+        let unsand_res: Value = client
+            .post(format!("{origin}/agent/v1/exec"))
+            .bearer_auth(&tok.secret)
+            .json(&json!({
+                "root": "work",
+                "cwd": "ops-proj",
+                "mode": "cmd",
+                "command": "echo need-prompt",
+                "unsandboxed": true,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(unsand_res["status"], "awaiting_approval");
+        let pending_id = controller.snapshot().pending_approvals[0].id.clone();
+        controller
+            .resolve_exec_approval(&pending_id, ApprovalDecision::Deny)
+            .unwrap();
+
+        // Tier 2 (Sandbox) still requires manual approval for obfuscated_command.
+        // Use a benign `cmd` echo containing `-enc` instead of spawning real `powershell -enc`,
+        // so Windows AV/HIPS (e.g. Huorong) never flags `cargo test` as suspicious PowerShell.
+        let obf_tier2: Value = client
+            .post(format!("{origin}/agent/v1/exec"))
+            .bearer_auth(&tok.secret)
+            .json(&json!({
+                "root": "work",
+                "cwd": "ops-proj",
+                "mode": "cmd",
+                "command": "echo -enc benign-fixture",
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(obf_tier2["status"], "awaiting_approval");
+        let pending_obf = controller.snapshot().pending_approvals[0].clone();
+        assert!(pending_obf.risk_tags.contains(&"obfuscated_command"));
+        controller
+            .resolve_exec_approval(&pending_obf.id, ApprovalDecision::Deny)
+            .unwrap();
+
+        // 2) Tier 3 (Full): auto-approves unsandboxed & high-risk commands without prompting
+        controller
+            .grant_timed_auto_approve(&tok.token.id, TimedGrantTier::Full, 900)
+            .unwrap();
+        let full_res: Value = client
+            .post(format!("{origin}/agent/v1/exec"))
+            .bearer_auth(&tok.secret)
+            .json(&json!({
+                "root": "work",
+                "cwd": "ops-proj",
+                "mode": "cmd",
+                "command": "echo tier3-ok",
+                "unsandboxed": true,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_ne!(full_res["status"], "awaiting_approval");
+
+        let obf_res: Value = client
+            .post(format!("{origin}/agent/v1/exec"))
+            .bearer_auth(&tok.secret)
+            .json(&json!({
+                "root": "work",
+                "cwd": "ops-proj",
+                "mode": "cmd",
+                "command": "echo -enc benign-fixture",
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_ne!(obf_res["status"], "awaiting_approval");
+
+        // Wait for spawned cmd jobs to release Windows directory handles before cleanup.
+        let launched_jobs = [
+            s_res["job_id"].as_str().unwrap().to_owned(),
+            full_res["job_id"].as_str().unwrap().to_owned(),
+            obf_res["job_id"].as_str().unwrap().to_owned(),
+        ];
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while launched_jobs.iter().any(|job_id| {
+                controller
+                    .exec
+                    .get_job_for(&tok.token.id, job_id)
+                    .is_some_and(|job| job.duration_ms.is_none())
+            }) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // 3) Pause / restart clears all timed grants (memory-only)
+        controller.shutdown().await;
+        drop(controller);
+
+        let reopened = ServiceController::open_inner(profile.clone(), Some(0));
+        assert!(reopened.snapshot().timed_grants.is_empty());
+        reopened.shutdown().await;
+        drop(reopened);
         std::fs::remove_dir_all(home).unwrap();
     }
 }

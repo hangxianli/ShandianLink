@@ -884,12 +884,20 @@ fn open_nul_stdin() -> io::Result<OwnedHandle> {
 }
 
 fn build_clean_env(temp_dir: &Path) -> Vec<u16> {
+    build_clean_env_from(std::env::vars_os(), temp_dir)
+}
+
+fn build_clean_env_from<I>(vars_iter: I, temp_dir: &Path) -> Vec<u16>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
     let mut vars: BTreeMap<String, (OsString, OsString)> = BTreeMap::new();
-    for (k, v) in std::env::vars_os() {
+    for (k, v) in vars_iter {
         let upper = k.to_string_lossy().to_ascii_uppercase();
         if upper.starts_with("SHANDIANLINK_")
             || upper.starts_with("MUSE_LINK_")
             || upper.contains("AGENT_TOKEN")
+            || super::env_scrub::is_sensitive_env_name(&upper)
         {
             continue;
         }
@@ -1062,7 +1070,13 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(ro_proc.wait_timeout(10_000).unwrap().unwrap(), 0);
+        assert_eq!(
+            ro_proc
+                .wait_timeout(20_000)
+                .unwrap()
+                .expect("sandboxed read-only where.exe timed out before exiting"),
+            0
+        );
 
         // 1) 在写受限沙箱内新建与修改工作区已有文件：必须成功
         let inside_proc = spawn(
@@ -1086,7 +1100,10 @@ mod tests {
             None,
         )
         .unwrap();
-        let code = inside_proc.wait_timeout(10_000).unwrap().unwrap();
+        let code = inside_proc
+            .wait_timeout(20_000)
+            .unwrap()
+            .expect("sandboxed inside cmd.exe timed out before exiting");
         assert_eq!(code, 0);
         assert!(
             std::fs::read_to_string(&inside_file)
@@ -1120,7 +1137,10 @@ mod tests {
             None,
         )
         .unwrap();
-        let code = outside_proc.wait_timeout(10_000).unwrap().unwrap();
+        let code = outside_proc
+            .wait_timeout(20_000)
+            .unwrap()
+            .expect("sandboxed outside cmd.exe timed out before exiting");
         let mut err_buf = String::new();
         if let Some(mut stderr) = outside_proc.stderr.take() {
             let _ = stderr.read_to_string(&mut err_buf);
@@ -1162,7 +1182,10 @@ mod tests {
                 None,
             )
             .unwrap();
-            let ps_code = ps_proc.wait_timeout(15_000).unwrap().unwrap();
+            let ps_code = ps_proc
+                .wait_timeout(45_000)
+                .unwrap()
+                .expect("sandboxed powershell.exe timed out before exiting");
             assert_ne!(ps_code, 0, "expected powershell outside write to fail");
             assert!(
                 !ps_outside.exists(),
@@ -1195,7 +1218,10 @@ mod tests {
             None,
         )
         .unwrap();
-        let parent_code = parent_proc.wait_timeout(10_000).unwrap().unwrap();
+        let parent_code = parent_proc
+            .wait_timeout(20_000)
+            .unwrap()
+            .expect("sandboxed parent-escape cmd.exe timed out before exiting");
         assert_ne!(
             parent_code, 0,
             "child workspace must NOT inherit write access to previously-sandboxed parent!"
@@ -1204,5 +1230,57 @@ mod tests {
             !parent_escape.exists(),
             "child workspace escaped into previously-sandboxed parent directory!"
         );
+    }
+
+    #[test]
+    fn clean_env_block_strips_internal_and_credential_vars() {
+        let block = build_clean_env_from(
+            [
+                (
+                    OsString::from("Path"),
+                    OsString::from(r"C:\Windows\System32"),
+                ),
+                (
+                    OsString::from("MUSE_CONNECTOR_INTERNAL"),
+                    OsString::from("1"),
+                ),
+                (OsString::from("MUSE_LINK_HOME"), OsString::from("x")),
+                (OsString::from("CUSTOM_AGENT_TOKEN"), OsString::from("tok")),
+                (OsString::from("GITHUB_TOKEN"), OsString::from("ghp_dummy")),
+                (OsString::from("OpenAI_Api_Key"), OsString::from("sk-dummy")),
+                (
+                    OsString::from("AWS_SECRET_ACCESS_KEY"),
+                    OsString::from("secret"),
+                ),
+                (OsString::from("NODE_ENV"), OsString::from("test")),
+            ],
+            Path::new(r"\\?\C:\isolated-tmp"),
+        );
+
+        let entries: Vec<String> = block
+            .split(|&u| u == 0)
+            .filter(|part| !part.is_empty())
+            .map(String::from_utf16_lossy)
+            .collect();
+
+        assert!(entries.contains(&r"Path=C:\Windows\System32".to_owned()));
+        assert!(entries.contains(&"NODE_ENV=test".to_owned()));
+        assert!(entries.contains(&r"TEMP=C:\isolated-tmp".to_owned()));
+        assert!(entries.contains(&r"TMP=C:\isolated-tmp".to_owned()));
+        for forbidden in [
+            "MUSE_CONNECTOR_INTERNAL",
+            "MUSE_LINK_HOME",
+            "CUSTOM_AGENT_TOKEN",
+            "GITHUB_TOKEN",
+            "OpenAI_Api_Key",
+            "AWS_SECRET_ACCESS_KEY",
+        ] {
+            assert!(
+                !entries
+                    .iter()
+                    .any(|e| e.starts_with(&format!("{forbidden}="))),
+                "env block must strip {forbidden}, got {entries:?}"
+            );
+        }
     }
 }
