@@ -5,8 +5,8 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { toast } from "sonner";
 import type { Language } from "@/lib/i18n";
 
-export type ProviderKind = "tailscale" | "cloudflare_named";
-export interface ProviderSettings { kind: ProviderKind; tunnel_id: string; hostname: string }
+export type ProviderKind = "tailscale" | "tailscale_serve" | "cloudflare_named";
+export interface ProviderSettings { kind: ProviderKind; tunnel_id: string; hostname: string; https_port?: number }
 export interface BridgeConfig { port: number; read_only: boolean; roots: Record<string, string> }
 export type FileAccessMode = "folders" | "full";
 export type FileGrantScope = "off" | "folders" | "all_local";
@@ -28,16 +28,65 @@ export interface FileAccessPolicy {
 export interface TunnelStatus {
   health: "Up" | "Degraded" | "Down" | "Paused" | "Unknown" | "Starting" | "Stopping" | "Conflict";
   api_up: boolean; funnel_up: boolean; url: string | null; enabled: boolean;
-  last_check: string; note: string; api_port: number; public_verified: boolean | null; agent_public_verified: boolean | null;
+  last_check: string; note: string; api_port: number;
+  cloudflared_running?: boolean | null;
+  cloudflare_diagnostic?: { message: string; time: string } | null;
+  agent_probe_at?: string | null;
+  public_verified: boolean | null; agent_public_verified: boolean | null;
 }
 export type DeviceNameUpdate = { id: string; pending: boolean };
 export type ExecMode = "direct" | "powershell" | "cmd";
 export type RiskTier = "auto" | "session" | "always";
 export type ApprovalDecision = "allow_once" | "allow_session" | "deny";
+export type TimedGrantTier = "sandbox" | "full";
+export type RemoteApprovalMode = "remote_preferred" | "remote_only" | "both";
+export interface AgentTokenScopes {
+  search: boolean;
+  read: boolean;
+  write: boolean;
+  exec: boolean;
+}
+export interface AgentTokenView {
+  id: string;
+  muse_name: string | null;
+  previous_muse_name: string | null;
+  muse_name_updated_at: string | null;
+  note: string;
+  token_hint: string;
+  enabled: boolean;
+  scopes: AgentTokenScopes;
+  roots: string[] | null;
+  created_at: string;
+  last_used_at: string | null;
+  effective_search: boolean;
+  effective_read: boolean;
+  effective_write: boolean;
+  effective_exec: boolean;
+  effective_roots: string[];
+  has_effective_grant: boolean;
+  has_pending_secret: boolean;
+}
+export interface AuthorizedFolderNode {
+  name: string;
+  alias: string;
+  relative: string;
+  scope: string;
+  path: string;
+  has_children: boolean;
+}
+export interface IssuedAgentToken {
+  token: AgentTokenView;
+  secret: string;
+}
 export interface ApprovalView {
   id: string;
   job_id: string;
   kind: string;
+  token_id: string;
+  muse_name: string | null;
+  previous_muse_name: string | null;
+  token_note: string;
+  token_hint: string;
   tier: RiskTier;
   allow_session: boolean;
   root: string;
@@ -52,8 +101,64 @@ export interface ApprovalView {
   expires_at_ms: number;
 }
 export interface SessionGrantView {
+  token_id: string;
+  token_label: string;
   workspace_path: string;
   expires_at_ms: number;
+}
+export interface TimedGrantView {
+  grant_id: string;
+  token_id: string;
+  token_label: string;
+  tier: TimedGrantTier;
+  duration_sec: number;
+  created_at: string;
+  expires_at_ms: number;
+  granted_by: string;
+}
+export interface RecentExecView {
+  job_id: string;
+  token_id: string;
+  token_label: string;
+  command: string;
+  workspace_path: string;
+  sandboxed: boolean;
+  tier: RiskTier;
+  status: string;
+  exit_code: number | null;
+  approval_source: string;
+  actor: string | null;
+  updated_at: string;
+}
+export type RemoteDeviceIcon = "phone" | "computer";
+export interface RemoteApprovalDeviceView {
+  id: string;
+  label: string;
+  platform: string;
+  note: string;
+  icon?: RemoteDeviceIcon | null;
+  created_at: string;
+  last_seen_at: string | null;
+  online: boolean;
+}
+export interface PendingPairingView {
+  label: string;
+  created_at: string;
+  expires_at_ms: number;
+}
+export interface IssuedPairingCode {
+  code: string;
+  label: string;
+  expires_at_ms: number;
+}
+export interface RemoteApprovalSnapshot {
+  enabled: boolean;
+  mode: RemoteApprovalMode;
+  has_pin: boolean;
+  pin_locked_until_ms: number | null;
+  active_clients: number;
+  devices: RemoteApprovalDeviceView[];
+  pending_pairing: PendingPairingView | null;
 }
 export interface Snapshot {
   run_id: string; profile: "development" | "production"; initialized: boolean; fresh_setup: boolean; setup_error: string | null;
@@ -66,11 +171,19 @@ export interface Snapshot {
   agent_enabled: boolean;
   agent_ready: boolean;
   agent_token_version?: string | null;
+  agent_tokens: AgentTokenView[];
+  exec_supported: boolean;
   exec_enabled: boolean;
+  exec_available: boolean;
+  legacy_api_enabled: boolean;
+  legacy_api_can_enable: boolean;
   pending_approvals: ApprovalView[];
   exec_sessions: SessionGrantView[];
+  timed_grants: TimedGrantView[];
+  recent_execs: RecentExecView[];
+  remote_approval: RemoteApprovalSnapshot;
   home: string; config: BridgeConfig;
-  desktop: { desired_enabled: boolean; provider: ProviderSettings; start_minimized: boolean; close_to_tray: boolean; permission_mode: string; language: Language; device_name: string; device_name_update?: DeviceNameUpdate | null; exec_enabled?: boolean };
+  desktop: { desired_enabled: boolean; provider: ProviderSettings; start_minimized: boolean; close_to_tray: boolean; permission_mode: string; language: Language; device_name: string; device_name_update?: DeviceNameUpdate | null; exec_enabled?: boolean; remote_approval_enabled?: boolean; remote_approval_mode?: RemoteApprovalMode; legacy_api_enabled?: boolean };
   suggested_device_name: string | null;
   status: TunnelStatus;
   stats: ActivityStats & { file_activity: ActivityStats };
@@ -79,6 +192,7 @@ export interface Snapshot {
   autostart: boolean | null; update_configured: boolean;
   platform?: "windows" | "macos" | "linux" | string;
   in_app_update_supported?: boolean;
+  auto_update_check_enabled?: boolean;
   install_kind?: string;
   log_bytes: number;
   log_errors: string[];
@@ -158,7 +272,9 @@ export function useBridge() {
   }, []);
   const fastPoll = snapshot?.index_status?.state === "indexing"
     || Boolean(snapshot?.file_access && snapshot.file_access.search !== "off" && snapshot.index_status?.state === "waiting")
-    || Boolean(snapshot?.pending_approvals?.length);
+    || Boolean(snapshot?.pending_approvals?.length)
+    || Boolean(snapshot?.timed_grants?.length)
+    || Boolean(snapshot?.remote_approval?.pending_pairing);
   useEffect(() => {
     if (!windowVisible) return;
     void refresh();
@@ -180,6 +296,10 @@ export function useBridge() {
   return { snapshot, error, setError, busy, run, refresh: refreshNow, legacy, windowVisible };
 }
 export type BridgeModel = ReturnType<typeof useBridge>;
-export const providerLabels = { tailscale: "Tailscale Funnel", cloudflare_named: "Cloudflare 命名隧道（自有域名）" } as const satisfies Record<ProviderKind, string>;
+export const providerLabels = {
+  tailscale: "Tailscale Funnel",
+  tailscale_serve: "Tailscale Serve（仅 Tailnet 内网）",
+  cloudflare_named: "Cloudflare 命名隧道（自有域名）",
+} as const satisfies Record<ProviderKind, string>;
 export const formatTime = (value: string, language: Language) => new Date(value).toLocaleString(language, { hour12: false });
 export function formatBytes(value: number) { if (value < 1024) return `${value} B`; if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KiB`; return `${(value / 1024 / 1024).toFixed(2)} MiB`; }
