@@ -57,7 +57,7 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: "1"
-      MUSE_CONNECTOR_REQUIRE_SYMLINK_TESTS: "1"
+      SHANDIANLINK_REQUIRE_SYMLINK_TESTS: "1"
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -133,7 +133,7 @@ jobs:
           $sig = "$installer.sig"
           $zip = Join-Path $outDir "ShandianLink-$version-windows-x64-portable.zip"
           & ./muse-connector/scripts/package-portable.ps1 `
-            -ConnectorExe "muse-connector/src-tauri/target/release/muse-connector.exe" `
+            -ConnectorExe "muse-connector/src-tauri/target/release/shandianlink.exe" `
             -Destination $portableDir `
             -NsisDestination $installer `
             -SignatureDestination $sig
