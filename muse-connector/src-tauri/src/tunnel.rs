@@ -5,7 +5,8 @@ use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -29,6 +30,9 @@ pub struct TunnelStatus {
     pub last_check: String,
     pub note: String,
     pub api_port: u16,
+    pub cloudflared_running: Option<bool>,
+    pub cloudflare_diagnostic: Option<CloudflareDiagnostic>,
+    pub agent_probe_at: Option<String>,
     pub public_verified: Option<bool>,
     pub agent_public_verified: Option<bool>,
 }
@@ -43,6 +47,9 @@ impl Default for TunnelStatus {
             last_check: String::new(),
             note: "尚未探测".into(),
             api_port: 0,
+            cloudflared_running: None,
+            cloudflare_diagnostic: None,
+            agent_probe_at: None,
             public_verified: None,
             agent_public_verified: None,
         }
@@ -50,6 +57,7 @@ impl Default for TunnelStatus {
 }
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct TunnelObservation {
+    pub cloudflare_diagnostic: Option<CloudflareDiagnostic>,
     pub configured: bool,
     pub online: bool,
     pub url: Option<String>,
@@ -59,6 +67,7 @@ pub struct TunnelObservation {
 impl TunnelObservation {
     pub(crate) fn simulated(owned: bool) -> Self {
         Self {
+            cloudflare_diagnostic: None,
             configured: owned,
             online: owned,
             url: None,
@@ -132,11 +141,14 @@ pub fn discover_executable(name: &str) -> Option<PathBuf> {
         }
     }
     if cfg!(unix) {
-        candidates.push(PathBuf::from("/usr/local/bin").join(name));
+        if let Some(home) = dirs::home_dir() {
+            candidates.push(home.join(".local/bin").join(name));
+        }
         // Apple Silicon Homebrew lives here; GUI apps start with a minimal
         // PATH that does not include it, so PATH lookup alone misses brew
         // installs of tailscale / cloudflared.
         candidates.push(PathBuf::from("/opt/homebrew/bin").join(name));
+        candidates.push(PathBuf::from("/usr/local/bin").join(name));
         candidates.push(PathBuf::from("/usr/bin").join(name));
     }
     // The macOS Tailscale app keeps its CLI inside the bundle under a
@@ -159,6 +171,53 @@ pub fn command(exe: &std::path::Path) -> Command {
     cmd.kill_on_drop(true);
     cmd
 }
+fn summarize_cli_error(stderr: &str, stdout: &str) -> String {
+    // Keep up to three non-empty lines so Tailscale Funnel's one-time
+    // authorization URL (usually printed after the first explanation line)
+    // stays visible in the surfaced error.
+    let source = if stderr.trim().is_empty() {
+        stdout
+    } else {
+        stderr
+    };
+    let lines: Vec<&str> = source
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(3)
+        .collect();
+    if lines.is_empty() {
+        "请检查工具登录与权限".to_string()
+    } else {
+        lines.join(" / ").chars().take(400).collect()
+    }
+}
+
+fn parse_tailscale_json(
+    exe: Option<&std::path::Path>,
+    raw: &str,
+    label: &str,
+) -> Result<Value, String> {
+    serde_json::from_str(raw).map_err(|_| {
+        let preview: String = raw
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(120)
+            .collect();
+        let output = if preview.is_empty() {
+            "空输出".to_string()
+        } else {
+            preview
+        };
+        match exe {
+            Some(path) => format!("{label}（工具：{}，输出：{}）", path.display(), output),
+            None => format!("{label}（输出：{}）", output),
+        }
+    })
+}
+
 pub async fn run_cli(exe: &std::path::Path, args: &[&str]) -> Result<String, String> {
     let mut cmd = command(exe);
     cmd.args(args);
@@ -168,14 +227,11 @@ pub async fn run_cli(exe: &std::path::Path, args: &[&str]) -> Result<String, Str
         .map_err(|e| format!("工具启动失败：{}", e.kind()))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        let first = stderr
-            .lines()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("请检查工具登录与权限");
+        let stdout = String::from_utf8_lossy(&out.stdout);
         return Err(format!(
             "工具退出码 {:?}：{}",
             out.status.code(),
-            first.chars().take(300).collect::<String>()
+            summarize_cli_error(&stderr, &stdout)
         ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -184,14 +240,132 @@ pub async fn run_cli(exe: &std::path::Path, args: &[&str]) -> Result<String, Str
 struct Owner {
     port: u16,
     provider: ProviderKind,
+    https_port: u16,
+    mapping: Option<Value>,
 }
 
+#[derive(Debug, PartialEq)]
+enum TunnelUse {
+    Idle,
+    ManagedChild,
+    Borrowed,
+    Created(Value),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TunnelStopOutcome {
+    Stopped,
+    PreservedBorrowed,
+    PreservedExternal,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CloudflareDiagnostic {
+    pub(crate) message: &'static str,
+    time: String,
+}
+
+#[derive(Default)]
+struct CloudflareOutput {
+    port: u16,
+    diagnostic: Option<CloudflareDiagnostic>,
+}
+
+impl CloudflareOutput {
+    fn observe_line(&mut self, line: &[u8]) {
+        let line = String::from_utf8_lossy(line);
+        if let Some((_, suffix)) = line.split_once("Starting metrics server on 127.0.0.1:")
+            && let Some((number, _)) = suffix.split_once("/metrics")
+            && let Ok(port) = number.parse::<u16>()
+        {
+            self.port = port;
+            return;
+        }
+        let message = if line.contains("Unable to reach the origin service") {
+            "Cloudflare 无法连接本地服务"
+        } else if line.contains("no such host") || line.contains("failed to resolve") {
+            "Cloudflare 域名解析失败"
+        } else if line.contains("Failed to serve tunnel connection")
+            || line.contains("failed to dial to edge")
+        {
+            "Cloudflare 边缘连接失败"
+        } else {
+            return;
+        };
+        self.diagnostic = Some(CloudflareDiagnostic {
+            message,
+            time: crate::core::audit::now_iso(),
+        });
+    }
+}
+
+// Keep one timestamped category per child. Raw lines may contain private URLs or tokens.
+async fn read_cloudflare_output(
+    mut pipe: impl tokio::io::AsyncRead + Unpin,
+    output: Arc<Mutex<CloudflareOutput>>,
+) {
+    use tokio::io::AsyncReadExt;
+    let mut buf = [0u8; 1024];
+    let mut line = Vec::new();
+    while let Ok(n) = pipe.read(&mut buf).await {
+        if n == 0 {
+            break;
+        }
+        for &byte in &buf[..n] {
+            if byte == b'\n' {
+                output.lock().unwrap().observe_line(&line);
+                line.clear();
+            } else if line.len() < 2048 {
+                line.push(byte);
+            }
+        }
+    }
+    if !line.is_empty() {
+        output.lock().unwrap().observe_line(&line);
+    }
+}
+
+async fn edge_ready(port: u16) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    if port == 0 {
+        return false;
+    }
+    tokio::time::timeout(Duration::from_millis(750), async {
+        let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .ok()?;
+        tcp.write_all(b"GET /ready HTTP/1.0\r\nHost: localhost\r\n\r\n")
+            .await
+            .ok()?;
+        let mut bytes = Vec::new();
+        tcp.take(4096).read_to_end(&mut bytes).await.ok()?;
+        let (head, body) = std::str::from_utf8(&bytes).ok()?.split_once("\r\n\r\n")?;
+        let reply: Value = serde_json::from_str(body).ok()?;
+        Some(
+            head.lines().next()?.split_whitespace().nth(1) == Some("200")
+                && reply["readyConnections"].as_u64()? > 0,
+        )
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(false)
+}
+
+#[cfg(test)]
+type TestCli = Box<dyn Fn(&[&str]) -> Result<String, String> + Send + Sync>;
+
 pub struct TunnelManager {
+    #[cfg(test)]
+    pub(crate) test_cli: Option<TestCli>,
     profile: RuntimeProfile,
+    cloudflare_output: Arc<Mutex<CloudflareOutput>>,
+    last_cloudflare_diagnostic: Option<CloudflareDiagnostic>,
+    pub(crate) configuration_conflict: bool,
     child: Option<Child>,
     #[cfg(windows)]
     child_job: Option<crate::core::job::ChildJob>,
-    owned: bool,
+    usage: TunnelUse,
     port: u16,
     current: ProviderSettings,
 }
@@ -199,27 +373,72 @@ impl TunnelManager {
     pub fn new(profile: RuntimeProfile) -> Self {
         Self {
             profile,
+            cloudflare_output: Default::default(),
+            last_cloudflare_diagnostic: None,
+            configuration_conflict: false,
             child: None,
             #[cfg(windows)]
             child_job: None,
-            owned: false,
+            #[cfg(test)]
+            test_cli: None,
+            usage: TunnelUse::Idle,
             port: 0,
             current: ProviderSettings::default(),
         }
     }
     fn owner_path(&self) -> PathBuf {
-        self.profile.home.join("tunnel-owner.json")
+        self.profile.home.join("tunnel-owner-v2.json")
     }
-    fn remember(&self, settings: &ProviderSettings, port: u16) -> Result<(), String> {
+    fn remember(
+        &self,
+        settings: &ProviderSettings,
+        port: u16,
+        mapping: Option<Value>,
+    ) -> Result<(), String> {
         crate::core::storage::atomic_write(
             &self.owner_path(),
             &serde_json::to_vec(&Owner {
                 port,
+                mapping,
                 provider: settings.kind.clone(),
+                https_port: settings.effective_https_port(),
             })
             .map_err(|e| e.to_string())?,
         )
         .map_err(|_| "不能保存隧道归属，已拒绝修改入口".into())
+    }
+    async fn tailscale_cli(&self, args: &[&str]) -> Result<String, String> {
+        #[cfg(test)]
+        if let Some(cli) = &self.test_cli {
+            return cli(args);
+        }
+        let exe = discover_executable(&exe_file_name("tailscale"))
+            .ok_or("未检测到 Tailscale，请先安装并登录")?;
+        run_cli(&exe, args).await
+    }
+    async fn mapping_status(&self, mode: &str) -> Result<Value, String> {
+        let exe = {
+            #[cfg(test)]
+            {
+                if self.test_cli.is_some() {
+                    None
+                } else {
+                    discover_executable(&exe_file_name("tailscale"))
+                }
+            }
+            #[cfg(not(test))]
+            {
+                discover_executable(&exe_file_name("tailscale"))
+            }
+        };
+        let raw = self.tailscale_cli(&[mode, "status", "--json"]).await?;
+        parse_tailscale_json(exe.as_deref(), &raw, "无法解析 Tailscale 配置，未改变入口")
+    }
+    fn forget_owner(&self) -> Result<(), String> {
+        match std::fs::remove_file(self.owner_path()) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result.map_err(|_| "入口已停止，但归属记录清理失败".into()),
+        }
     }
     pub async fn start(
         &mut self,
@@ -229,59 +448,138 @@ impl TunnelManager {
         if self.profile.is_development() {
             self.current = settings.clone();
             self.port = port;
-            self.owned = true;
+            self.usage = TunnelUse::ManagedChild;
             return self.observe().await;
         }
+        self.configuration_conflict = false;
+        validate_provider(settings).inspect_err(|_| self.configuration_conflict = true)?;
+        let mut created_here = false;
         match settings.kind {
-            ProviderKind::Tailscale => {
-                let exe = discover_executable(&exe_file_name("tailscale"))
-                    .ok_or("未检测到 Tailscale，请先安装并登录")?;
-                let raw = run_cli(&exe, &["funnel", "status", "--json"]).await?;
-                let cfg: Value = serde_json::from_str(&raw)
-                    .map_err(|_| "无法解析 Tailscale 配置，未改变入口")?;
-                ensure_exclusive_mapping(&cfg, port)?;
-                self.remember(settings, port)?;
-                // 先记归属再执行：超时/崩溃后可以识别本次未完成操作。
+            ProviderKind::Tailscale | ProviderKind::TailscaleServe => {
+                let https_port = settings.effective_https_port();
+                let funnel = settings.kind == ProviderKind::Tailscale;
+                let mode = if funnel { "funnel" } else { "serve" };
+                let cfg = self.mapping_status(mode).await?;
+                let existing = matching_mapping(&cfg, port, https_port, funnel)
+                    .inspect_err(|_| self.configuration_conflict = true)?;
                 self.current = settings.clone();
                 self.port = port;
-                self.owned = true;
-                run_cli(&exe, &["funnel", "--bg", "--https=443", &port.to_string()]).await?;
+                if let Some(mapping) = existing {
+                    if self.usage != TunnelUse::Created(mapping) {
+                        if matches!(self.usage, TunnelUse::Created(_)) {
+                            self.forget_owner()?;
+                        }
+                        self.usage = TunnelUse::Borrowed;
+                    }
+                } else {
+                    self.usage = TunnelUse::Idle;
+                    self.remember(settings, port, None)?;
+                    let flag = format!("--https={https_port}");
+                    self.tailscale_cli(&[mode, "--bg", &flag, &port.to_string()])
+                        .await?;
+                    let after = self.mapping_status(mode).await?;
+                    let mapping = matching_mapping(&after, port, https_port, funnel)?
+                        .ok_or("无法确认新建隧道映射，已保留现场配置")?;
+                    created_here = true;
+                    self.usage = TunnelUse::Created(mapping.clone());
+                    if let Err(error) = self.remember(settings, port, Some(mapping)) {
+                        self.stop().await?;
+                        return Err(error);
+                    }
+                }
             }
             ProviderKind::CloudflareNamed => {
                 let exe = discover_executable(&exe_file_name("cloudflared"))
                     .ok_or("未检测到 cloudflared，请先安装")?;
-                validate_provider(settings)?;
-                let mut cmd = command(&exe);
-                cmd.arg("tunnel").arg("--no-autoupdate").args([
-                    "--url",
-                    &format!("http://127.0.0.1:{port}"),
-                    "run",
-                    &settings.tunnel_id,
-                ]);
-                cmd.stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null());
-                let child = cmd
-                    .spawn()
-                    .map_err(|e| format!("cloudflared 启动失败：{}", e.kind()))?;
-                #[cfg(windows)]
-                {
-                    self.child_job = Some(
-                        crate::core::job::ChildJob::attach_tokio(&child)
-                            .map_err(|_| "无法建立隧道子进程退出保护，已取消启动")?,
-                    );
-                }
-                self.child = Some(child);
-                self.current = settings.clone();
-                self.port = port;
-                self.owned = true;
+                self.start_cloudflared(&exe, settings, port)?;
+                // Give cloudflared a short window to publish its local readiness port
+                // and establish an initial edge connection before reporting status.
+                self.wait_cloudflare_ready(Duration::from_secs(3)).await;
             }
         }
-        self.observe().await
+        let observed = self.observe().await;
+        if observed.is_err() && created_here {
+            self.stop().await?;
+        }
+        observed
     }
-    pub async fn stop(&mut self) -> Result<(), String> {
+    fn start_cloudflared(
+        &mut self,
+        exe: &std::path::Path,
+        settings: &ProviderSettings,
+        port: u16,
+    ) -> Result<(), String> {
+        let mut cmd = command(exe);
+        cmd.arg("tunnel").arg("--no-autoupdate").args([
+            // The metrics listener announces its assigned port at Info.
+            "--loglevel",
+            "info",
+            "--metrics",
+            "127.0.0.1:0",
+            "--url",
+            &format!("http://127.0.0.1:{port}"),
+            "run",
+            &settings.tunnel_id,
+        ]);
+        cmd.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("cloudflared 启动失败：{}", e.kind()))?;
+        #[cfg(windows)]
+        {
+            match crate::core::job::ChildJob::attach_tokio(&child) {
+                Ok(job) => self.child_job = Some(job),
+                Err(_) => {
+                    let _ = child.start_kill();
+                    return Err("无法建立隧道子进程退出保护，已取消启动".into());
+                }
+            }
+        }
+        self.cloudflare_output = Default::default();
+        if let Some(stdout) = child.stdout.take() {
+            tokio::spawn(read_cloudflare_output(
+                stdout,
+                self.cloudflare_output.clone(),
+            ));
+        }
+        if let Some(stderr) = child.stderr.take() {
+            tokio::spawn(read_cloudflare_output(
+                stderr,
+                self.cloudflare_output.clone(),
+            ));
+        }
+        self.child = Some(child);
+        self.current = settings.clone();
+        self.port = port;
+        self.usage = TunnelUse::ManagedChild;
+        Ok(())
+    }
+    async fn wait_cloudflare_ready(&mut self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let exited = self
+                .child
+                .as_mut()
+                .is_none_or(|child| !matches!(child.try_wait(), Ok(None)));
+            if exited {
+                return;
+            }
+            let port = self.cloudflare_output.lock().unwrap().port;
+            if port != 0 && edge_ready(port).await {
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return;
+            }
+            tokio::time::sleep(remaining.min(Duration::from_millis(150))).await;
+        }
+    }
+    pub async fn stop(&mut self) -> Result<TunnelStopOutcome, String> {
         if self.profile.is_development() {
-            self.owned = false;
-            return Ok(());
+            self.usage = TunnelUse::Idle;
+            return Ok(TunnelStopOutcome::Stopped);
         }
         if let Some(mut child) = self.child.take() {
             let _ = child.start_kill();
@@ -297,31 +595,55 @@ impl TunnelManager {
         {
             self.child_job.take();
         }
-        if self.owned && self.current.kind == ProviderKind::Tailscale {
-            let exe = discover_executable(&exe_file_name("tailscale"))
-                .ok_or("Tailscale 工具不可用，无法清理入口")?;
-            let raw = run_cli(&exe, &["funnel", "status", "--json"]).await?;
-            let cfg: Value =
-                serde_json::from_str(&raw).map_err(|_| "无法确认隧道归属，未撤销入口")?;
-            ensure_exclusive_mapping(&cfg, self.port)?;
-            if has_mapping(&cfg, self.port) {
-                run_cli(&exe, &["funnel", "--https=443", "off"]).await?;
+        self.cloudflare_output = Default::default();
+        self.last_cloudflare_diagnostic = None;
+        self.configuration_conflict = false;
+        let outcome = match &self.usage {
+            TunnelUse::Borrowed => TunnelStopOutcome::PreservedBorrowed,
+            TunnelUse::Created(expected) => {
+                let https_port = self.current.effective_https_port();
+                let funnel = self.current.kind == ProviderKind::Tailscale;
+                let mode = if funnel { "funnel" } else { "serve" };
+                let cfg = self.mapping_status(mode).await?;
+                let outcome = match matching_mapping(&cfg, self.port, https_port, funnel) {
+                    Ok(Some(current)) if &current == expected => {
+                        self.tailscale_cli(&[mode, &format!("--https={https_port}"), "off"])
+                            .await?;
+                        TunnelStopOutcome::Stopped
+                    }
+                    Ok(None) => TunnelStopOutcome::Stopped,
+                    Ok(Some(_)) | Err(_) => TunnelStopOutcome::PreservedExternal,
+                };
+                self.forget_owner()?;
+                outcome
             }
-        }
-        let was_owned = self.owned;
-        self.owned = false;
-        if was_owned && self.owner_path().exists() {
-            std::fs::remove_file(self.owner_path())
-                .map_err(|_| "入口已停止，但归属记录清理失败")?;
-        }
-        Ok(())
+            TunnelUse::Idle | TunnelUse::ManagedChild => TunnelStopOutcome::Stopped,
+        };
+        self.usage = TunnelUse::Idle;
+        Ok(outcome)
     }
     pub async fn observe(&mut self) -> Result<TunnelObservation, String> {
         if self.profile.is_development() {
-            return Ok(TunnelObservation::simulated(self.owned));
+            return Ok(TunnelObservation::simulated(self.usage != TunnelUse::Idle));
         }
+        #[cfg(test)]
+        if self.test_cli.is_some() && self.current.kind.is_tailscale() {
+            let funnel = self.current.kind == ProviderKind::Tailscale;
+            let cfg = self
+                .mapping_status(if funnel { "funnel" } else { "serve" })
+                .await?;
+            return Ok(evaluate_tailscale_status(
+                &cfg,
+                true,
+                self.port,
+                self.current.effective_https_port(),
+                funnel,
+            ));
+        }
+        let https_port = self.current.effective_https_port();
         match self.current.kind {
-            ProviderKind::Tailscale => observe_tailscale(self.port).await,
+            ProviderKind::Tailscale => observe_tailscale(self.port, https_port).await,
+            ProviderKind::TailscaleServe => observe_tailscale_serve(self.port, https_port).await,
             ProviderKind::CloudflareNamed => {
                 let running = match self.child.as_mut() {
                     Some(child) => child
@@ -330,13 +652,28 @@ impl TunnelManager {
                         .is_none(),
                     None => false,
                 };
+                let (port, diagnostic) = {
+                    let output = self.cloudflare_output.lock().unwrap();
+                    (output.port, output.diagnostic.clone())
+                };
+                if let Some(diagnostic) = diagnostic {
+                    self.last_cloudflare_diagnostic = Some(diagnostic);
+                }
+                let ready = running && edge_ready(port).await;
+                if ready {
+                    self.last_cloudflare_diagnostic = None;
+                    self.cloudflare_output.lock().unwrap().diagnostic = None;
+                }
                 let url = Some(format!("https://{}", self.current.hostname));
                 Ok(TunnelObservation {
+                    cloudflare_diagnostic: self.last_cloudflare_diagnostic.clone(),
                     configured: running,
-                    online: running,
+                    online: ready,
                     url,
-                    note: if running {
-                        "隧道进程运行中；公网来源尚未验证".into()
+                    note: if ready {
+                        "Cloudflare 边缘连接已就绪".into()
+                    } else if running {
+                        "cloudflared 正在运行，等待边缘连接就绪".into()
                     } else {
                         "隧道进程已退出".into()
                     },
@@ -351,88 +688,294 @@ impl TunnelManager {
             && let Ok(owner) = serde_json::from_slice::<Owner>(&raw)
             && owner.provider == settings.kind
             && owner.port == port
+            && owner.https_port == settings.effective_https_port()
         {
-            self.owned = true;
-            self.port = port;
-            self.current = settings.clone();
+            if let Some(mapping) = owner.mapping {
+                self.usage = TunnelUse::Created(mapping);
+            }
         }
     }
     pub fn is_owned(&self) -> bool {
-        self.owned
+        matches!(self.usage, TunnelUse::Created(_) | TunnelUse::ManagedChild)
     }
-    pub(crate) fn is_live_tailscale(&self, port: u16) -> bool {
-        self.owned && self.current.kind == ProviderKind::Tailscale && self.port == port
+    pub fn is_borrowed(&self) -> bool {
+        self.usage == TunnelUse::Borrowed
+    }
+    pub(crate) fn live_tailscale_target(&self, port: u16) -> Option<(ProviderKind, u16)> {
+        (self.usage != TunnelUse::Idle && self.current.kind.is_tailscale() && self.port == port)
+            .then(|| {
+                (
+                    self.current.kind.clone(),
+                    self.current.effective_https_port(),
+                )
+            })
     }
 }
 
-pub(crate) async fn observe_tailscale(port: u16) -> Result<TunnelObservation, String> {
+// Keep the whole selected listener, including host names and handler options. Other
+// ports may change independently and must never give us authority to remove one.
+fn matching_mapping(
+    cfg: &Value,
+    port: u16,
+    https_port: u16,
+    funnel: bool,
+) -> Result<Option<Value>, String> {
+    ensure_exclusive_mapping(cfg, port, https_port)?;
+    let select = |key: &str| -> serde_json::Map<String, Value> {
+        cfg[key]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(host, _)| host_matches_https_port(host, https_port))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    };
+    let web = select("Web");
+    let allow = select("AllowFunnel");
+    let tcp = &cfg["TCP"][https_port.to_string()];
+    if tcp.is_null() && web.is_empty() && allow.is_empty() {
+        return Ok(None);
+    }
+    if web.len() == 1
+        && allow.keys().all(|host| web.contains_key(host))
+        && (if funnel {
+            has_mapping(cfg, port, https_port)
+        } else {
+            has_serve_only_mapping(cfg, port, https_port)
+                && !has_funnel_enabled_on_port(cfg, https_port)
+        })
+    {
+        return Ok(Some(
+            serde_json::json!({"TCP":tcp, "Web":web, "AllowFunnel":allow}),
+        ));
+    }
+    if funnel && has_serve_only_mapping(cfg, port, https_port) {
+        return Err(format!(
+            "检测到 HTTPS 端口 {https_port} 已配置 Tailscale Serve（仅内网），已拒绝自动开启公网 Funnel；如需仅 Tailnet 内网访问，请在连接页切换为 Tailscale Serve"
+        ));
+    }
+    if !funnel && has_funnel_enabled_on_port(cfg, https_port) {
+        return Err(format!(
+            "HTTPS 端口 {https_port} 当前已开启公网 Tailscale Funnel，已拒绝按仅内网模式接管；请先关闭 Funnel 或切换至 Tailscale Funnel 模式"
+        ));
+    }
+    Err(format!("HTTPS 端口 {https_port} 路由结构未知，未改变转发"))
+}
+
+pub(crate) async fn observe_tailscale_target(
+    port: u16,
+    kind: &ProviderKind,
+    https_port: u16,
+) -> Result<TunnelObservation, String> {
+    match kind {
+        ProviderKind::TailscaleServe => observe_tailscale_serve(port, https_port).await,
+        _ => observe_tailscale(port, https_port).await,
+    }
+}
+
+pub(crate) async fn observe_tailscale(
+    port: u16,
+    https_port: u16,
+) -> Result<TunnelObservation, String> {
+    observe_tailscale_mode(port, https_port, true).await
+}
+
+pub(crate) async fn observe_tailscale_serve(
+    port: u16,
+    https_port: u16,
+) -> Result<TunnelObservation, String> {
+    observe_tailscale_mode(port, https_port, false).await
+}
+
+async fn observe_tailscale_mode(
+    port: u16,
+    https_port: u16,
+    require_funnel: bool,
+) -> Result<TunnelObservation, String> {
     let exe = discover_executable(&exe_file_name("tailscale")).ok_or("未安装 Tailscale")?;
-    let raw = run_cli(&exe, &["funnel", "status", "--json"]).await?;
-    let cfg: Value = serde_json::from_str(&raw).map_err(|_| "Tailscale 状态未知：配置解析失败")?;
-    let configured = has_mapping(&cfg, port);
-    let node: Value = serde_json::from_str(&run_cli(&exe, &["status", "--json"]).await?)
-        .map_err(|_| "节点状态解析失败")?;
+    let subcommand = if require_funnel { "funnel" } else { "serve" };
+    let raw = run_cli(&exe, &[subcommand, "status", "--json"]).await?;
+    let cfg = parse_tailscale_json(Some(&exe), &raw, "Tailscale 状态未知：配置解析失败")?;
+    let node_raw = run_cli(&exe, &["status", "--json"]).await?;
+    let node = parse_tailscale_json(Some(&exe), &node_raw, "节点状态解析失败")?;
     let online = node["BackendState"] == "Running" && node["Self"]["Online"] == true;
-    let url = cfg["Web"].as_object().and_then(|web| {
+    Ok(evaluate_tailscale_status(
+        &cfg,
+        online,
+        port,
+        https_port,
+        require_funnel,
+    ))
+}
+
+fn evaluate_tailscale_status(
+    cfg: &Value,
+    online: bool,
+    port: u16,
+    https_port: u16,
+    require_funnel: bool,
+) -> TunnelObservation {
+    if require_funnel {
+        let configured = has_mapping(cfg, port, https_port);
+        let serve_only = !configured && has_serve_only_mapping(cfg, port, https_port);
+        let url = if configured {
+            extract_tailscale_url(cfg, port, https_port, true)
+        } else {
+            None
+        };
+        TunnelObservation {
+            cloudflare_diagnostic: None,
+            configured,
+            online,
+            url,
+            note: if !online {
+                "Tailscale 节点未在线".into()
+            } else if serve_only {
+                format!(
+                    "检测到 HTTPS 端口 {https_port} 已配置 Tailscale Serve（仅内网）；如需仅 Tailnet 访问，请在连接页切换为 Tailscale Serve"
+                )
+            } else if !configured {
+                "隧道映射与当前 API 不一致".into()
+            } else {
+                "隧道已配置；公网来源尚未验证".into()
+            },
+        }
+    } else {
+        let funnel_on = has_funnel_enabled_on_port(cfg, https_port);
+        let configured = has_serve_only_mapping(cfg, port, https_port) && !funnel_on;
+        let url = if configured {
+            extract_tailscale_url(cfg, port, https_port, false)
+        } else {
+            None
+        };
+        TunnelObservation {
+            cloudflare_diagnostic: None,
+            configured,
+            online,
+            url,
+            note: if !online {
+                "Tailscale 节点未在线".into()
+            } else if funnel_on {
+                format!("HTTPS 端口 {https_port} 当前已开启公网 Funnel，与仅 Tailnet 内网模式不符")
+            } else if !configured {
+                "隧道映射与当前 API 不一致".into()
+            } else {
+                "Tailnet 内网转发已配置（不暴露公网）；尚未验证连接".into()
+            },
+        }
+    }
+}
+
+fn proxy_matches_port(value: &Value, port: u16) -> bool {
+    value
+        .as_str()
+        .is_some_and(|raw| raw.trim_end_matches('/') == format!("http://127.0.0.1:{port}"))
+}
+
+fn host_matches_https_port(host: &str, https_port: u16) -> bool {
+    host.ends_with(&format!(":{https_port}"))
+}
+
+fn extract_tailscale_url(
+    cfg: &Value,
+    port: u16,
+    https_port: u16,
+    require_funnel: bool,
+) -> Option<String> {
+    cfg["Web"].as_object().and_then(|web| {
         web.iter()
             .find(|(host, v)| {
-                host.ends_with(":443")
-                    && v["Handlers"]["/"]["Proxy"] == format!("http://127.0.0.1:{}", port)
+                host_matches_https_port(host, https_port)
+                    && proxy_matches_port(&v["Handlers"]["/"]["Proxy"], port)
+                    && if require_funnel {
+                        cfg["AllowFunnel"][host.as_str()] == true
+                    } else {
+                        cfg["AllowFunnel"][host.as_str()] != true
+                    }
             })
-            .map(|(host, _)| format!("https://{}", host.trim_end_matches(":443")))
-    });
-    Ok(TunnelObservation {
-        configured,
-        online,
-        url,
-        note: if !online {
-            "Tailscale 节点未在线".into()
-        } else if !configured {
-            "隧道映射与当前 API 不一致".into()
-        } else {
-            "隧道已配置；公网来源尚未验证".into()
-        },
+            .map(|(host, _)| {
+                if https_port == 443 {
+                    format!("https://{}", host.trim_end_matches(":443"))
+                } else {
+                    format!("https://{host}")
+                }
+            })
     })
 }
 
 pub fn validate_provider(settings: &ProviderSettings) -> Result<(), String> {
-    if settings.kind == ProviderKind::CloudflareNamed {
-        if settings.tunnel_id.is_empty()
-            || settings.tunnel_id.len() > 100
-            || !settings
-                .tunnel_id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
-            return Err("请输入有效的隧道 ID 或名称".into());
+    match settings.kind {
+        ProviderKind::Tailscale => {
+            if !matches!(settings.https_port, 443 | 8443 | 10000) {
+                return Err("Tailscale Funnel 仅支持 443、8443 或 10000 端口".into());
+            }
         }
-        let hostname = &settings.hostname;
-        if hostname.len() > 253
-            || !hostname.contains('.')
-            || !hostname.split('.').all(|s| {
-                !s.is_empty()
-                    && s.len() <= 63
-                    && !s.starts_with('-')
-                    && !s.ends_with('-')
-                    && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-            })
-        {
-            return Err("请输入不含协议、端口或路径的域名".into());
+        ProviderKind::TailscaleServe => {
+            if settings.https_port == 0 {
+                return Err("请输入 1–65535 之间的有效 HTTPS 端口".into());
+            }
+        }
+        ProviderKind::CloudflareNamed => {
+            if settings.tunnel_id.is_empty()
+                || settings.tunnel_id.len() > 100
+                || !settings
+                    .tunnel_id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                return Err("请输入有效的隧道 ID 或名称".into());
+            }
+            let hostname = &settings.hostname;
+            if hostname.len() > 253
+                || !hostname.contains('.')
+                || !hostname.split('.').all(|s| {
+                    !s.is_empty()
+                        && s.len() <= 63
+                        && !s.starts_with('-')
+                        && !s.ends_with('-')
+                        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                })
+            {
+                return Err("请输入不含协议、端口或路径的域名".into());
+            }
         }
     }
     Ok(())
 }
-fn has_mapping(cfg: &Value, port: u16) -> bool {
-    cfg["TCP"]["443"]["HTTPS"] == true
+fn has_mapping(cfg: &Value, port: u16, https_port: u16) -> bool {
+    let tcp_port = https_port.to_string();
+    cfg["TCP"][&tcp_port]["HTTPS"] == true
         && cfg["Web"].as_object().is_some_and(|web| {
             web.iter().any(|(host, v)| {
-                host.ends_with(":443")
-                    && v["Handlers"]["/"]["Proxy"] == format!("http://127.0.0.1:{port}")
-                    && cfg["AllowFunnel"][host] == true
+                host_matches_https_port(host, https_port)
+                    && proxy_matches_port(&v["Handlers"]["/"]["Proxy"], port)
+                    && cfg["AllowFunnel"][host.as_str()] == true
             })
         })
 }
-pub(crate) fn ensure_exclusive_mapping(cfg: &Value, port: u16) -> Result<(), String> {
+fn has_serve_only_mapping(cfg: &Value, port: u16, https_port: u16) -> bool {
+    let tcp_port = https_port.to_string();
+    cfg["TCP"][&tcp_port]["HTTPS"] == true
+        && cfg["Web"].as_object().is_some_and(|web| {
+            web.iter().any(|(host, v)| {
+                host_matches_https_port(host, https_port)
+                    && proxy_matches_port(&v["Handlers"]["/"]["Proxy"], port)
+                    && cfg["AllowFunnel"][host.as_str()] != true
+            })
+        })
+}
+fn has_funnel_enabled_on_port(cfg: &Value, https_port: u16) -> bool {
+    cfg["AllowFunnel"].as_object().is_some_and(|allow| {
+        allow
+            .iter()
+            .any(|(host, enabled)| host_matches_https_port(host, https_port) && *enabled == true)
+    })
+}
+pub(crate) fn ensure_exclusive_mapping(
+    cfg: &Value,
+    port: u16,
+    https_port: u16,
+) -> Result<(), String> {
     let object = cfg
         .as_object()
         .ok_or("Tailscale 返回了未知结构，未改变转发")?;
@@ -443,27 +986,34 @@ pub(crate) fn ensure_exclusive_mapping(cfg: &Value, port: u16) -> Result<(), Str
     {
         return Err("Tailscale 配置结构未知，未改变转发".into());
     }
-    if object.get("Web").is_some_and(|v| !v.is_object()) {
+    if ["Web", "TCP", "AllowFunnel"].iter().any(|key| {
+        object
+            .get(*key)
+            .is_some_and(|v| !v.is_null() && !v.is_object())
+    }) {
         return Err("Tailscale 路由结构无效".into());
     }
     if let Some(web) = cfg["Web"].as_object() {
         for (host, entry) in web {
-            if !host.ends_with(":443") {
+            if !host_matches_https_port(host, https_port) {
                 continue;
             }
             if let Some(handlers) = entry["Handlers"].as_object() {
                 for (path, handler) in handlers {
-                    if path != "/" || handler["Proxy"] != format!("http://127.0.0.1:{port}") {
-                        return Err("443 入口含其他应用的转发，已拒绝覆盖或撤销".into());
+                    if path != "/" || !proxy_matches_port(&handler["Proxy"], port) {
+                        return Err(format!(
+                            "HTTPS 端口 {https_port} 含其他应用的转发，已拒绝覆盖或撤销"
+                        ));
                     }
                 }
             } else {
-                return Err("443 路由结构未知，未改变转发".into());
+                return Err(format!("HTTPS 端口 {https_port} 路由结构未知，未改变转发"));
             }
         }
     }
-    if cfg["TCP"]["443"].get("TCPForward").is_some() {
-        return Err("443 正被其他 TCP 转发使用".into());
+    let tcp_port = https_port.to_string();
+    if cfg["TCP"][&tcp_port].get("TCPForward").is_some() {
+        return Err(format!("HTTPS 端口 {https_port} 正被其他 TCP 转发使用"));
     }
     Ok(())
 }
@@ -486,17 +1036,184 @@ mod tests {
             assert_eq!(platform_exe_name("cloudflared.exe"), "cloudflared");
         }
     }
+    #[tokio::test]
+    async fn only_confirmed_created_mappings_are_removed() {
+        use std::sync::{Arc, Mutex};
+        for funnel in [false, true] {
+            let settings = ProviderSettings {
+                kind: if funnel {
+                    ProviderKind::Tailscale
+                } else {
+                    ProviderKind::TailscaleServe
+                },
+                https_port: 8443,
+                ..Default::default()
+            };
+            let profile = RuntimeProfile {
+                kind: crate::profile::ProfileKind::Production,
+                onboarding_qa: false,
+                home: std::env::temp_dir().join(crate::core::token::generate()),
+            };
+            std::fs::create_dir(&profile.home).unwrap();
+            std::fs::write(
+                profile.home.join("tunnel-owner.json"),
+                serde_json::to_vec(
+                    &json!({"provider":settings.kind,"port":18790,"https_port":8443}),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let manual = json!({"Web":{"test:8443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:18790"}}}},
+                "TCP":{"8443":{"HTTPS":true}},"AllowFunnel":{"test:8443":funnel}});
+            let cfg = Arc::new(Mutex::new(manual.clone()));
+            let writes = Arc::new(Mutex::new(Vec::<String>::new()));
+            let manager = || {
+                let mut m = TunnelManager::new(profile.clone());
+                let (cfg, writes, manual) = (cfg.clone(), writes.clone(), manual.clone());
+                m.test_cli = Some(Box::new(move |args| {
+                    let mut cfg = cfg.lock().unwrap();
+                    if args[1] == "status" {
+                        return Ok(cfg.to_string());
+                    }
+                    writes.lock().unwrap().push(args.join(" "));
+                    *cfg = if args.contains(&"off") {
+                        json!({})
+                    } else {
+                        manual.clone()
+                    };
+                    Ok(String::new())
+                }));
+                m.adopt_pending_owner(&settings, 18790);
+                m
+            };
+            let mut m = manager();
+            m.start(&settings, 18790).await.unwrap();
+            assert!(m.is_borrowed());
+            assert_eq!(
+                m.stop().await.unwrap(),
+                TunnelStopOutcome::PreservedBorrowed
+            );
+            assert!(writes.lock().unwrap().is_empty());
+            *cfg.lock().unwrap() = json!({});
+            m.start(&settings, 18790).await.unwrap();
+            assert!(m.is_owned());
+            drop(m);
+            let mut recovered = manager();
+            assert_eq!(recovered.stop().await.unwrap(), TunnelStopOutcome::Stopped);
+            assert_eq!(writes.lock().unwrap().len(), 2);
+            assert!(writes.lock().unwrap()[1].ends_with("--https=8443 off"));
+            recovered.start(&settings, 18790).await.unwrap();
+            cfg.lock().unwrap()["Web"]["test:8443"]["Handlers"]["/other"] =
+                json!({"Proxy":"http://127.0.0.1:3333"});
+            assert_eq!(
+                recovered.stop().await.unwrap(),
+                TunnelStopOutcome::PreservedExternal
+            );
+            assert_eq!(writes.lock().unwrap().len(), 3);
+            std::fs::remove_dir_all(profile.home).unwrap();
+        }
+    }
+
     #[test]
     fn mapping_checks_target_and_rejects_foreign_handlers() {
-        assert!(ensure_exclusive_mapping(&json!(null), 18790).is_err());
-        assert!(ensure_exclusive_mapping(&json!({"unexpected":true}), 18790).is_err());
-        assert!(ensure_exclusive_mapping(&json!({"Web":[]}), 18790).is_err());
+        assert!(ensure_exclusive_mapping(&json!(null), 18790, 443).is_err());
+        assert!(ensure_exclusive_mapping(&json!({"unexpected":true}), 18790, 443).is_err());
+        assert!(ensure_exclusive_mapping(&json!({"Web":[]}), 18790, 443).is_err());
         let cfg = json!({"TCP":{"443":{"HTTPS":true}},"Web":{"example.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:18790"}}}},"AllowFunnel":{"example.ts.net:443":true}});
-        assert!(has_mapping(&cfg, 18790));
-        assert!(!has_mapping(&cfg, 18795));
-        assert!(ensure_exclusive_mapping(&cfg, 18795).is_err());
+        assert!(has_mapping(&cfg, 18790, 443));
+        assert!(!has_mapping(&cfg, 18795, 443));
+        assert!(ensure_exclusive_mapping(&cfg, 18795, 443).is_err());
         let foreign = json!({"Web":{"example.ts.net:443":{"Handlers":{"/other":{"Proxy":"http://127.0.0.1:1234"}}}}});
-        assert!(ensure_exclusive_mapping(&foreign, 18790).is_err());
+        assert!(ensure_exclusive_mapping(&foreign, 18790, 443).is_err());
+        // 443 被其他应用占用时，切换至 8443 互不冲突
+        assert!(ensure_exclusive_mapping(&foreign, 18790, 8443).is_ok());
+
+        let serve_only = json!({
+            "TCP": {"443": {"HTTPS": true}},
+            "Web": {"example.ts.net:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:18790/"}}}}
+        });
+        assert!(ensure_exclusive_mapping(&serve_only, 18790, 443).is_ok());
+        assert!(has_serve_only_mapping(&serve_only, 18790, 443));
+        assert!(!has_mapping(&serve_only, 18790, 443));
+        assert!(!has_funnel_enabled_on_port(&serve_only, 443));
+
+        // Tailscale Serve 模式识别纯内网映射并提取 HTTPS 地址（443 省略端口）
+        let serve_obs = evaluate_tailscale_status(&serve_only, true, 18790, 443, false);
+        assert!(serve_obs.configured);
+        assert!(serve_obs.online);
+        assert_eq!(serve_obs.url.as_deref(), Some("https://example.ts.net"));
+        assert!(serve_obs.note.contains("Tailnet"));
+
+        // 自定义非 443 端口：与 443 上的其他服务共存，且 URL 保留端口号
+        let serve_custom = json!({
+            "TCP": {"443": {"HTTPS": true}, "8443": {"HTTPS": true}},
+            "Web": {
+                "example.ts.net:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:3000"}}},
+                "example.ts.net:8443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:18790"}}}
+            },
+            "AllowFunnel": {"example.ts.net:443": true}
+        });
+        assert!(ensure_exclusive_mapping(&serve_custom, 18790, 8443).is_ok());
+        assert!(!has_funnel_enabled_on_port(&serve_custom, 8443));
+        let custom_obs = evaluate_tailscale_status(&serve_custom, true, 18790, 8443, false);
+        assert!(custom_obs.configured);
+        assert_eq!(
+            custom_obs.url.as_deref(),
+            Some("https://example.ts.net:8443")
+        );
+
+        // Tailscale Funnel 模式遇到仅 Serve 映射时，不判为公网就绪并引导切换
+        let funnel_sees_serve = evaluate_tailscale_status(&serve_only, true, 18790, 443, true);
+        assert!(!funnel_sees_serve.configured);
+        assert_eq!(funnel_sees_serve.url, None);
+        assert!(funnel_sees_serve.note.contains("Tailscale Serve"));
+
+        // Tailscale Serve 模式遇到已开公网 Funnel 时拒绝当作纯内网
+        let serve_sees_funnel = evaluate_tailscale_status(&cfg, true, 18790, 443, false);
+        assert!(!serve_sees_funnel.configured);
+        assert_eq!(serve_sees_funnel.url, None);
+        assert!(serve_sees_funnel.note.contains("Funnel"));
+
+        // 正常 Funnel 模式识别公网地址
+        let funnel_obs = evaluate_tailscale_status(&cfg, true, 18790, 443, true);
+        assert!(funnel_obs.configured);
+        assert_eq!(funnel_obs.url.as_deref(), Some("https://example.ts.net"));
+
+        // 提供方端口校验：Funnel 仅限 443 / 8443 / 10000，Serve 允许 1-65535
+        for ok_port in [443, 8443, 10000] {
+            assert!(
+                validate_provider(&ProviderSettings {
+                    kind: ProviderKind::Tailscale,
+                    https_port: ok_port,
+                    ..ProviderSettings::default()
+                })
+                .is_ok()
+            );
+        }
+        assert!(
+            validate_provider(&ProviderSettings {
+                kind: ProviderKind::Tailscale,
+                https_port: 8080,
+                ..ProviderSettings::default()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_provider(&ProviderSettings {
+                kind: ProviderKind::TailscaleServe,
+                https_port: 18443,
+                ..ProviderSettings::default()
+            })
+            .is_ok()
+        );
+        assert!(
+            validate_provider(&ProviderSettings {
+                kind: ProviderKind::TailscaleServe,
+                https_port: 0,
+                ..ProviderSettings::default()
+            })
+            .is_err()
+        );
     }
     #[cfg(windows)]
     #[tokio::test]
@@ -517,5 +1234,207 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cloudflare_output_retains_only_loopback_port_and_classified_errors() {
+        let output: Arc<Mutex<CloudflareOutput>> = Default::default();
+        let log = b"Starting metrics server on 10.0.0.1:80/metrics\nStarting metrics server on 127.0.0.1:32123/metrics\nERR lookup private.test: no such host\n";
+        read_cloudflare_output(&log[..], output.clone()).await;
+        assert_eq!(output.lock().unwrap().port, 32123);
+        assert_eq!(
+            output.lock().unwrap().diagnostic.as_ref().unwrap().message,
+            "Cloudflare 域名解析失败"
+        );
+        read_cloudflare_output(
+            &b"Unable to reach the origin service: private.test"[..],
+            output.clone(),
+        )
+        .await;
+        let state = output.lock().unwrap();
+        let diagnostic = state.diagnostic.as_ref().unwrap();
+        assert_eq!(diagnostic.message, "Cloudflare 无法连接本地服务");
+        assert!(
+            !serde_json::to_string(diagnostic)
+                .unwrap()
+                .contains("private.test")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_cloudflared_requests_info_probes_port_and_preserves_crash_diagnostic() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let metrics = listener.local_addr().unwrap();
+        let home = std::env::temp_dir().join(format!("muse-cf-{}", crate::core::token::generate()));
+        std::fs::create_dir(&home).unwrap();
+        let exe = home.join("cloudflared");
+        // Suppress the metrics line unless --loglevel info is explicitly passed.
+        let script = format!(
+            r#"#!/bin/sh
+case " $* " in
+    *" --loglevel info "*) echo 'Starting metrics server on {metrics}/metrics' >&2 ;;
+esac
+exec /bin/sleep 15
+"#
+        );
+        std::fs::write(&exe, script).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let crashing = home.join("cloudflared-fail");
+        std::fs::write(
+            &crashing,
+            "#!/bin/sh\necho 'ERR lookup secret.invalid: no such host' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&crashing, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut manager = TunnelManager::new(RuntimeProfile {
+            kind: crate::profile::ProfileKind::Production,
+            home: home.clone(),
+            onboarding_qa: false,
+        });
+        let settings = ProviderSettings {
+            kind: ProviderKind::CloudflareNamed,
+            hostname: "qa.invalid".into(),
+            ..Default::default()
+        };
+
+        // 1) A failing child records a categorized diagnostic that survives respawn until ready.
+        manager
+            .start_cloudflared(&crashing, &settings, 12345)
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let obs = manager.observe().await.unwrap();
+                if !obs.configured && obs.cloudflare_diagnostic.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            manager
+                .observe()
+                .await
+                .unwrap()
+                .cloudflare_diagnostic
+                .as_ref()
+                .map(|d| d.message),
+            Some("Cloudflare 域名解析失败")
+        );
+
+        // Respawning a new child before readiness keeps the previous diagnostic visible.
+        manager.start_cloudflared(&exe, &settings, 12345).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = String::new();
+            BufReader::new(&mut stream)
+                .read_line(&mut request)
+                .await
+                .unwrap();
+            assert!(request.starts_with("GET /ready "));
+            stream
+                .write_all(b"HTTP/1.0 200 OK\r\n\r\n{\"readyConnections\":1}")
+                .await
+                .unwrap();
+        });
+        manager.wait_cloudflare_ready(Duration::from_secs(3)).await;
+        // Once the server accepts one probe during wait_cloudflare_ready, verify wait succeeded
+        // quickly; start a second accept for the explicit observe() call.
+        server.await.unwrap();
+        let _ = manager.stop().await;
+        assert!(manager.last_cloudflare_diagnostic.is_none());
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn live_child_without_edge_registration_is_degraded_and_exit_is_visible() {
+        let profile = RuntimeProfile {
+            kind: crate::profile::ProfileKind::Production,
+            home: Default::default(),
+            onboarding_qa: false,
+        };
+        let mut manager = TunnelManager::new(profile);
+        manager.current.kind = ProviderKind::CloudflareNamed;
+        manager.current.hostname = "qa.invalid".into();
+        let child = command(std::path::Path::new("/bin/cat"))
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        manager.child = Some(child);
+        let alive = manager.observe().await.unwrap();
+        assert!(alive.configured && !alive.online);
+        let child = manager.child.as_mut().unwrap();
+        drop(child.stdin.take());
+        child.wait().await.unwrap();
+        let exited = manager.observe().await.unwrap();
+        assert!(!exited.configured && !exited.online);
+        assert_eq!(exited.note, "隧道进程已退出");
+    }
+
+    #[tokio::test]
+    async fn cloudflare_readiness_requires_a_registered_edge_connection() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        for (status, connections, expected) in [(503, 0, false), (200, 0, false), (200, 2, true)] {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut req = String::new();
+                BufReader::new(&mut stream)
+                    .read_line(&mut req)
+                    .await
+                    .unwrap();
+                assert!(req.starts_with("GET /ready "));
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.0 {status} test\r\n\r\n{{\"readyConnections\":{connections}}}"
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                stream.shutdown().await.unwrap();
+            });
+            assert_eq!(edge_ready(port).await, expected);
+            server.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn cli_error_summary_preserves_multiline_authorization_url_and_json_diagnostics() {
+        let stderr = "Funnel is not enabled on your tailnet.\nTo enable, visit:\nhttps://login.tailscale.com/f/funnel?node=abc\nextra ignored line";
+        let summary = summarize_cli_error(stderr, "");
+        assert!(summary.contains("Funnel is not enabled"));
+        assert!(summary.contains("https://login.tailscale.com/f/funnel?node=abc"));
+        assert!(!summary.contains("extra ignored line"));
+
+        let fallback = summarize_cli_error("   \n", "stdout diagnostic line");
+        assert_eq!(fallback, "stdout diagnostic line");
+
+        let err = parse_tailscale_json(
+            Some(std::path::Path::new("/usr/local/bin/tailscale")),
+            "not json\nline2",
+            "无法解析 Tailscale 配置，未改变入口",
+        )
+        .unwrap_err();
+        assert!(err.contains("无法解析 Tailscale 配置，未改变入口"));
+        assert!(err.contains("/usr/local/bin/tailscale"));
+        assert!(err.contains("not json line2"));
+
+        let empty_err = parse_tailscale_json(None, "   ", "节点状态解析失败").unwrap_err();
+        assert!(empty_err.contains("空输出"));
     }
 }

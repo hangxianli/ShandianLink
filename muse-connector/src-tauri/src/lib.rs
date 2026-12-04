@@ -41,6 +41,8 @@ fn get_snapshot(
     result["platform"] = json!(std::env::consts::OS);
     result["update_configured"] = json!(updater::is_configured());
     result["in_app_update_supported"] = json!(install_kind.can_install_in_app());
+    result["auto_update_check_enabled"] =
+        json!(!state.profile.is_development() || updater::debug_auto_check_enabled());
     result["install_kind"] = json!(install_kind.as_str());
     result
 }
@@ -107,12 +109,45 @@ async fn rebuild_search_index(state: tauri::State<'_, Services>) -> Result<(), S
     state.rebuild_search_index().await
 }
 #[tauri::command]
-async fn set_agent_access(enabled: bool, state: tauri::State<'_, Services>) -> Result<(), String> {
-    state.set_agent_access(enabled).await
+async fn create_agent_token(
+    draft: core::agent_tokens::AgentTokenDraft,
+    state: tauri::State<'_, Services>,
+) -> Result<core::agent_tokens::IssuedAgentToken, String> {
+    state.create_agent_token(draft).await
+}
+#[tauri::command]
+async fn update_agent_token(
+    id: String,
+    update: core::agent_tokens::AgentTokenUpdate,
+    state: tauri::State<'_, Services>,
+) -> Result<core::agent_tokens::AgentTokenView, String> {
+    state.update_agent_token(&id, update).await
+}
+#[tauri::command]
+async fn rotate_agent_token(
+    id: String,
+    state: tauri::State<'_, Services>,
+) -> Result<core::agent_tokens::IssuedAgentToken, String> {
+    state.rotate_agent_token(&id).await
+}
+#[tauri::command]
+async fn revoke_agent_token(id: String, state: tauri::State<'_, Services>) -> Result<(), String> {
+    state.revoke_agent_token(&id).await
+}
+#[tauri::command]
+async fn revoke_all_agent_tokens(state: tauri::State<'_, Services>) -> Result<(), String> {
+    state.revoke_all_agent_tokens().await
 }
 #[tauri::command]
 async fn set_exec_enabled(enabled: bool, state: tauri::State<'_, Services>) -> Result<(), String> {
     state.set_exec_enabled(enabled).await
+}
+#[tauri::command]
+async fn set_legacy_api_enabled(
+    enabled: bool,
+    state: tauri::State<'_, Services>,
+) -> Result<(), String> {
+    state.set_legacy_api_enabled(enabled).await
 }
 #[tauri::command]
 fn resolve_exec_approval(
@@ -127,30 +162,163 @@ fn revoke_exec_sessions(state: tauri::State<'_, Services>) {
     state.revoke_exec_sessions();
 }
 #[tauri::command]
-fn open_agent_token(
+async fn set_remote_approval_config(
+    enabled: bool,
+    mode: core::remote_approval::RemoteApprovalMode,
+    state: tauri::State<'_, Services>,
+) -> Result<(), String> {
+    state.set_remote_approval_config(enabled, mode).await
+}
+#[tauri::command]
+fn create_remote_pairing_code(
+    label: String,
+    state: tauri::State<'_, Services>,
+) -> Result<core::remote_approval::IssuedPairingCode, String> {
+    state.create_remote_pairing_code(&label)
+}
+#[tauri::command]
+fn cancel_remote_pairing_code(state: tauri::State<'_, Services>) {
+    state.cancel_remote_pairing_code();
+}
+#[tauri::command]
+fn update_remote_approval_device_note(
+    device_id: String,
+    note: String,
+    icon: Option<String>,
+    state: tauri::State<'_, Services>,
+) -> Result<bool, String> {
+    state.update_remote_approval_device_note(&device_id, &note, icon.as_deref())
+}
+#[tauri::command]
+fn revoke_remote_approval_device(
+    device_id: String,
+    state: tauri::State<'_, Services>,
+) -> Result<bool, String> {
+    state.revoke_remote_approval_device(&device_id)
+}
+#[tauri::command]
+fn revoke_all_remote_approval_devices(state: tauri::State<'_, Services>) -> Result<usize, String> {
+    state.revoke_all_remote_approval_devices()
+}
+#[tauri::command]
+fn set_remote_approval_pin(pin: String, state: tauri::State<'_, Services>) -> Result<(), String> {
+    state.set_remote_approval_pin(&pin)
+}
+#[tauri::command]
+fn clear_remote_approval_pin(state: tauri::State<'_, Services>) -> Result<(), String> {
+    state.clear_remote_approval_pin()
+}
+#[tauri::command]
+fn grant_timed_auto_approve(
+    token_id: String,
+    tier: core::exec_runtime::TimedGrantTier,
+    duration_sec: u64,
+    state: tauri::State<'_, Services>,
+) -> Result<core::exec_runtime::TimedGrantView, String> {
+    state.grant_timed_auto_approve(&token_id, tier, duration_sec)
+}
+#[tauri::command]
+fn revoke_timed_auto_approve(
+    token_id: String,
+    abort_running: bool,
+    state: tauri::State<'_, Services>,
+) -> bool {
+    state.revoke_timed_auto_approve(&token_id, abort_running)
+}
+#[tauri::command]
+fn revoke_all_timed_auto_approve(abort_running: bool, state: tauri::State<'_, Services>) -> usize {
+    state.revoke_all_timed_auto_approve(abort_running)
+}
+#[tauri::command]
+fn open_legacy_token(
     app: tauri::AppHandle,
     state: tauri::State<'_, Services>,
 ) -> Result<(), String> {
     app.opener()
-        .reveal_item_in_dir(state.agent_token_path()?)
-        .map_err(|_| "无法找到本机 Muse 文件工具令牌".into())
+        .reveal_item_in_dir(state.legacy_token_path()?)
+        .map_err(|_| "无法找到旧版文件令牌".into())
 }
 #[tauri::command]
-fn copy_agent_token(
+fn copy_secret_text(window: tauri::WebviewWindow, secret: String) -> Result<(), String> {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+        return Err("无效的密钥内容".into());
+    }
+    copy_secret_to_window(&window, trimmed)
+}
+#[tauri::command]
+fn copy_pending_agent_token(
+    id: String,
     window: tauri::WebviewWindow,
     state: tauri::State<'_, Services>,
 ) -> Result<(), String> {
-    let secret = state.current_agent_token()?;
+    let secret = state
+        .pending_agent_token_secret(&id)
+        .ok_or("该令牌明文已清除（Muse 已首次连入或软件已重启）；如需重新获取，请轮换此令牌")?;
+    copy_secret_to_window(&window, &secret)
+}
+fn copy_secret_to_window(window: &tauri::WebviewWindow, secret: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
         let owner = window.hwnd().map_err(|_| "无法读取连接器窗口")?;
-        clipboard::copy_secret(owner.0, &secret).map_err(str::to_owned)
+        clipboard::copy_secret(owner.0, secret).map_err(str::to_owned)
     }
     #[cfg(not(windows))]
     {
         let _ = window;
-        clipboard::copy_secret(&secret).map_err(str::to_owned)
+        clipboard::copy_secret(secret).map_err(str::to_owned)
     }
+}
+#[tauri::command]
+async fn list_authorized_roots(
+    state: tauri::State<'_, Services>,
+) -> Result<Vec<core::access_runtime::AuthorizedFolderNode>, String> {
+    let svc = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || svc.list_authorized_roots())
+        .await
+        .map_err(|_| "读取已授权目录列表未完成".to_string())
+}
+#[tauri::command]
+async fn list_authorized_subfolders(
+    alias: String,
+    relative: Option<String>,
+    state: tauri::State<'_, Services>,
+) -> Result<Vec<core::access_runtime::AuthorizedFolderNode>, String> {
+    let svc = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        svc.list_authorized_subfolders(&alias, relative.as_deref())
+    })
+    .await
+    .map_err(|_| "读取子目录列表未完成".to_string())?
+}
+#[tauri::command]
+fn open_authorized_folder(
+    path: String,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Services>,
+) -> Result<(), String> {
+    let target = state.validate_openable_folder(&path)?;
+    // Strip Windows verbatim prefix before handing path to OS shell / Explorer.
+    let display = {
+        let raw = target.to_string_lossy();
+        #[cfg(windows)]
+        {
+            if let Some(stripped) = raw.strip_prefix(r"\\?\UNC\") {
+                format!(r"\\{stripped}")
+            } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+                stripped.to_owned()
+            } else {
+                raw.into_owned()
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            raw.into_owned()
+        }
+    };
+    app.opener()
+        .open_path(display, None::<&str>)
+        .map_err(|_| "无法在文件管理器中打开该目录".into())
 }
 #[tauri::command]
 async fn search_local_files(
@@ -172,14 +340,7 @@ async fn save_provider(
 }
 #[tauri::command]
 async fn rotate_file_token(state: tauri::State<'_, Services>) -> Result<(), String> {
-    let api = state.api.clone();
-    tokio::task::spawn_blocking(move || api.rotate_token())
-        .await
-        .map_err(|_| "文件令牌轮换未完成".to_string())??;
-    state
-        .logs
-        .runtime_entry("info", "文件令牌已轮换，请在本机更新安全卡片");
-    Ok(())
+    state.rotate_file_token().await
 }
 #[tauri::command]
 async fn save_preferences(
@@ -244,6 +405,7 @@ fn set_autostart(
 }
 #[tauri::command]
 async fn pick_directory(
+    existing: Option<Vec<std::path::PathBuf>>,
     app: tauri::AppHandle,
     state: tauri::State<'_, Services>,
 ) -> Result<Option<String>, String> {
@@ -254,6 +416,7 @@ async fn pick_directory(
             "选择允许 Muse 访问的目录",
             "Choose a folder Muse can access",
             "Muse がアクセスできるフォルダーを選択",
+            "Muse가 접근할 수 있는 폴더 선택",
         ));
         if profile.onboarding_qa {
             dialog = dialog.set_directory(profile.home.join("files"));
@@ -261,9 +424,22 @@ async fn pick_directory(
         dialog
             .blocking_pick_folder()
             .map(|p| {
-                p.into_path()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .map_err(|_| "无法转换选择的目录".to_string())
+                let selected = p
+                    .into_path()
+                    .map_err(|_| "无法转换选择的目录".to_string())?;
+                // Preserve existing spelling when re-selecting the same directory object;
+                // leave inaccessible/reparse selections intact so policy validation reports the exact reason.
+                let path = match core::handle::directory_id(&selected) {
+                    Ok(id) => existing
+                        .unwrap_or_default()
+                        .into_iter()
+                        .find(|path| {
+                            core::handle::directory_id(path).is_ok_and(|other| other == id)
+                        })
+                        .unwrap_or(selected),
+                    Err(_) => selected,
+                };
+                Ok(path.to_string_lossy().into_owned())
             })
             .transpose()
     })
@@ -359,7 +535,12 @@ async fn export_logs(
         let picked = app
             .dialog()
             .file()
-            .set_title(language.text("导出日志", "Export logs", "ログをエクスポート"))
+            .set_title(language.text(
+                "导出日志",
+                "Export logs",
+                "ログをエクスポート",
+                "로그 내보내기",
+            ))
             .set_file_name(&file_name)
             .add_filter(filter_name, &[ext])
             .blocking_save_file();
@@ -399,11 +580,23 @@ async fn prior_funnel() -> Option<Value> {
 async fn takeover_legacy(state: tauri::State<'_, Services>) -> Result<(), String> {
     state.profile.require_production()?;
     state.toggle(false).await?;
+    let previous_legacy = state.desktop_state().legacy_api_enabled;
+    if !previous_legacy {
+        state.set_legacy_api_enabled(true).await?;
+    }
     let profile = state.profile.clone();
     let old = prior_funnel().await;
-    tauri::async_runtime::spawn_blocking(move || legacy::takeover(&profile, old))
-        .await
-        .map_err(|_| "旧系统接管任务中断".to_string())??;
+    if let Err(error) =
+        tauri::async_runtime::spawn_blocking(move || legacy::takeover(&profile, old))
+            .await
+            .map_err(|_| "旧系统接管任务中断".to_string())
+            .and_then(|res| res)
+    {
+        if !previous_legacy {
+            let _ = state.set_legacy_api_enabled(false).await;
+        }
+        return Err(error);
+    }
     for _ in 0..20 {
         if tokio::net::TcpStream::connect(("127.0.0.1", state.api.config_snapshot().port))
             .await
@@ -415,6 +608,9 @@ async fn takeover_legacy(state: tauri::State<'_, Services>) -> Result<(), String
     }
     if let Err(error) = state.toggle(true).await {
         let _ = state.toggle(false).await;
+        if !previous_legacy {
+            let _ = state.set_legacy_api_enabled(false).await;
+        }
         let profile = state.profile.clone();
         let restored =
             tauri::async_runtime::spawn_blocking(move || legacy::restore(&profile)).await;
@@ -455,6 +651,8 @@ fn open_tool_setup(tool: String, app: tauri::AppHandle) -> Result<(), String> {
         "tailscale" => {
             if cfg!(target_os = "macos") {
                 "https://tailscale.com/download/mac"
+            } else if cfg!(target_os = "linux") {
+                "https://tailscale.com/download/linux"
             } else {
                 "https://tailscale.com/download/windows"
             }
@@ -462,16 +660,31 @@ fn open_tool_setup(tool: String, app: tauri::AppHandle) -> Result<(), String> {
         "tailscale_login" => {
             if cfg!(target_os = "macos") {
                 "https://tailscale.com/docs/install/mac"
+            } else if cfg!(target_os = "linux") {
+                "https://tailscale.com/docs/install/linux"
             } else {
                 "https://tailscale.com/docs/install/windows"
             }
         }
         "tailscale_funnel" => "https://tailscale.com/docs/features/tailscale-funnel#enable-funnel",
+        "tailscale_serve" => "https://tailscale.com/docs/features/tailscale-serve",
+        "tailscale_dns" => "https://login.tailscale.com/admin/dns",
         "cloudflared" => {
             "https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/"
         }
         "domains" => "https://dash.cloudflare.com/",
-        "everything" => "https://www.voidtools.com/support/everything/installing_everything/",
+        "everything" => {
+            if cfg!(windows) {
+                "https://www.voidtools.com/support/everything/installing_everything/"
+            } else if cfg!(target_os = "macos") {
+                return Err(
+                    "Everything 仅支持 Windows；macOS 使用系统自带的 Spotlight 搜索，无需安装"
+                        .into(),
+                );
+            } else {
+                return Err("Everything 仅支持 Windows".into());
+            }
+        }
         "macos_full_disk_access" if cfg!(target_os = "macos") => {
             "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
         }
@@ -530,6 +743,7 @@ async fn cloudflare_action(
                 kind: profile::ProviderKind::CloudflareNamed,
                 tunnel_id: name.ok_or("请选择隧道")?,
                 hostname: hostname.ok_or("请输入主机名")?,
+                ..ProviderSettings::default()
             };
             tunnel::validate_provider(&settings)?;
             tunnel::run_cli(
@@ -558,8 +772,19 @@ async fn test_public_connection(
     if !status.api_up || !status.funnel_up {
         return Err("请先开启并配置连接".into());
     }
-    let url = status.url.as_ref().ok_or("尚未取得公网地址")?;
-    let parsed = reqwest::Url::parse(&url).map_err(|_| "公网地址无效")?;
+    let tailnet_only = state.desktop_state().provider.kind == profile::ProviderKind::TailscaleServe;
+    let url = status.url.as_ref().ok_or(if tailnet_only {
+        "尚未取得 Tailnet 地址"
+    } else {
+        "尚未取得公网地址"
+    })?;
+    let parsed = reqwest::Url::parse(&url).map_err(|_| {
+        if tailnet_only {
+            "Tailnet 地址无效"
+        } else {
+            "公网地址无效"
+        }
+    })?;
     if parsed.scheme() != "https"
         || parsed.username() != ""
         || parsed.password().is_some()
@@ -567,58 +792,102 @@ async fn test_public_connection(
         || parsed.query().is_some()
         || parsed.fragment().is_some()
     {
-        return Err("公网测试只允许经过 TLS 的已配置入口".into());
+        return Err("连接测试只允许经过 TLS 的已配置入口".into());
     }
     let client = public_http_client()?;
     let agent_context = if agent.unwrap_or(false) {
         Some(state.agent_probe_context().await?)
     } else {
+        if !state.legacy_api_ready() {
+            return Err("请先生成 Muse 专用令牌，或在「设置 → 兼容性」开启旧版 /api 接口".into());
+        }
         None
     };
     let (route, credential) = match &agent_context {
-        Some((token, _)) => ("/agent/v1/roots", token.clone()),
-        None => ("/api/health", state.api.token()),
+        Some((probe_secret, _, _, _)) => ("/agent/v1/health", probe_secret.clone()),
+        None => ("/api/health?compact=1", state.api.token()),
     };
-    let endpoint = parsed.join(route).map_err(|_| "公网地址无效")?;
+    let endpoint = parsed.join(route).map_err(|_| {
+        if tailnet_only {
+            "Tailnet 地址无效"
+        } else {
+            "公网地址无效"
+        }
+    })?;
     let result = async {
         let mut response = client
             .get(endpoint)
             .bearer_auth(&credential)
             .send()
             .await
-            .map_err(|_| "公网请求失败，请检查网络、DNS 和证书")?;
+            .map_err(|_| {
+                if tailnet_only {
+                    "Tailnet 请求失败，请检查 Tailscale 登录、DNS 和证书"
+                } else {
+                    "公网请求失败，请检查网络、DNS 和证书"
+                }
+            })?;
         if response.status() != reqwest::StatusCode::OK {
-            return Err("公网入口没有返回成功健康响应");
+            return Err(if tailnet_only {
+                "Tailnet 入口没有返回成功健康响应"
+            } else {
+                "公网入口没有返回成功健康响应"
+            });
         }
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| "公网响应读取失败")? {
+        while let Some(chunk) = response.chunk().await.map_err(|_| {
+            if tailnet_only {
+                "Tailnet 响应读取失败"
+            } else {
+                "公网响应读取失败"
+            }
+        })? {
             if bytes.len() + chunk.len() > 65536 {
-                return Err("公网响应超出健康接口限制");
+                return Err(if tailnet_only {
+                    "Tailnet 响应超出健康接口限制"
+                } else {
+                    "公网响应超出健康接口限制"
+                });
             }
             bytes.extend_from_slice(&chunk);
         }
-        let body: Value =
-            serde_json::from_slice(&bytes).map_err(|_| "公网响应不是文件服务 JSON")?;
+        let body: Value = serde_json::from_slice(&bytes).map_err(|_| {
+            if tailnet_only {
+                "Tailnet 响应不是文件服务 JSON"
+            } else {
+                "公网响应不是文件服务 JSON"
+            }
+        })?;
         let matches_protocol = if agent_context.is_some() {
-            body["version"] == "1"
-                && ["search", "read", "write"]
-                    .iter()
-                    .all(|operation| body["roots"][*operation].is_array())
+            core::api::matches_agent_health(&body)
         } else {
             body["ok"] == true && body["version"] == "0.3"
         };
         if !matches_protocol {
-            return Err("公网响应与文件协议不匹配");
+            return Err(if tailnet_only {
+                "Tailnet 响应与文件协议不匹配"
+            } else {
+                "公网响应与文件协议不匹配"
+            });
         }
         Ok(())
     }
     .await;
-    if let Some((token, policy)) = agent_context {
+    if let Some((_probe_secret, probe_guard, token_version, policy)) = agent_context {
+        drop(probe_guard);
         state
-            .mark_agent_public_result(&status, &token, &policy, result.is_ok())
+            .mark_agent_public_result(&status, token_version.as_deref(), &policy, result.is_ok())
             .await?;
         return result
-            .map(|()| json!({"message":"Muse 专用令牌的公网验证通过"}))
+            .map(|()| {
+                json!({
+                    "message": if tailnet_only {
+                        "Muse 专用令牌的 Tailnet 验证通过"
+                    } else {
+                        "Muse 专用令牌的公网验证通过"
+                    }
+                })
+            })
             .map_err(str::to_owned);
     }
     match result {
@@ -626,9 +895,19 @@ async fn test_public_connection(
             state.mark_public_result(
                 &status,
                 true,
-                "公网健康接口已验证；仍需 Muse 来源端读写验收",
+                if tailnet_only {
+                    "Tailnet 健康接口已验证；仍需 Muse 来源端读写验收"
+                } else {
+                    "公网健康接口已验证；仍需 Muse 来源端读写验收"
+                },
             )?;
-            Ok(json!({"message":"公网健康接口验证通过，尚未代替 Muse 读写验收"}))
+            Ok(json!({
+                "message": if tailnet_only {
+                    "Tailnet 健康接口验证通过，尚未代替 Muse 读写验收"
+                } else {
+                    "公网健康接口验证通过，尚未代替 Muse 读写验收"
+                }
+            }))
         }
         Err(e) => {
             state.mark_public_result(&status, false, e)?;
@@ -777,19 +1056,26 @@ pub fn run() {
                             .unwrap_or(false);
                         match event {
                             ApprovalEvent::Requested => {
-                                if !visible {
-                                    auto_shown.store(true, Ordering::Release);
-                                }
-                                if let Ok(window) = tray::open_main(&main_handle) {
-                                    // Windows 后台窗口调用 SetForegroundWindow 会被系统拦截，临时置顶才能立即弹出到当前视口上方
-                                    let _ = window.set_always_on_top(true);
-                                    approval_topmost.store(true, Ordering::Release);
-                                    let _ = window.request_user_attention(Some(
-                                        tauri::UserAttentionType::Critical,
-                                    ));
-                                    let _ = window.set_focus();
+                                if events.should_popup_local_desktop() {
+                                    if !visible {
+                                        auto_shown.store(true, Ordering::Release);
+                                    }
+                                    if let Ok(window) = tray::open_main(&main_handle) {
+                                        // Windows 后台窗口调用 SetForegroundWindow 会被系统拦截，临时置顶才能立即弹出到当前视口上方
+                                        let _ = window.set_always_on_top(true);
+                                        approval_topmost.store(true, Ordering::Release);
+                                        let _ = window.request_user_attention(Some(
+                                            tauri::UserAttentionType::Critical,
+                                        ));
+                                        let _ = window.set_focus();
+                                        let _ = window.emit("bridge-snapshot", events.snapshot());
+                                    }
+                                } else if let Some(window) = main_handle.get_webview_window("main")
+                                    && visible
+                                {
                                     let _ = window.emit("bridge-snapshot", events.snapshot());
                                 }
+                                tray::refresh(&main_handle);
                             }
                             ApprovalEvent::Drained => {
                                 if let Some(window) = main_handle.get_webview_window("main") {
@@ -804,6 +1090,7 @@ pub fn run() {
                                         let _ = window.emit("desktop-visibility", false);
                                     }
                                 }
+                                tray::refresh(&main_handle);
                             }
                             ApprovalEvent::Updated => {
                                 if let Some(window) = main_handle.get_webview_window("main")
@@ -811,6 +1098,7 @@ pub fn run() {
                                 {
                                     let _ = window.emit("bridge-snapshot", events.snapshot());
                                 }
+                                tray::refresh(&main_handle);
                             }
                         }
                     });
@@ -830,12 +1118,32 @@ pub fn run() {
             list_local_disks,
             clear_search_index,
             rebuild_search_index,
-            set_agent_access,
+            create_agent_token,
+            update_agent_token,
+            rotate_agent_token,
+            revoke_agent_token,
+            revoke_all_agent_tokens,
             set_exec_enabled,
+            set_legacy_api_enabled,
             resolve_exec_approval,
             revoke_exec_sessions,
-            open_agent_token,
-            copy_agent_token,
+            set_remote_approval_config,
+            create_remote_pairing_code,
+            cancel_remote_pairing_code,
+            update_remote_approval_device_note,
+            revoke_remote_approval_device,
+            revoke_all_remote_approval_devices,
+            set_remote_approval_pin,
+            clear_remote_approval_pin,
+            grant_timed_auto_approve,
+            revoke_timed_auto_approve,
+            revoke_all_timed_auto_approve,
+            open_legacy_token,
+            copy_secret_text,
+            copy_pending_agent_token,
+            list_authorized_roots,
+            list_authorized_subfolders,
+            open_authorized_folder,
             search_local_files,
             cancel_local_file_search,
             save_provider,

@@ -1,6 +1,6 @@
 # 更新日志
 
-[简体中文](CHANGELOG.md) · [English](CHANGELOG.en.md) · [返回 README](README.md)
+[简体中文](CHANGELOG.md) · [English](CHANGELOG.en.md) · [日本語](CHANGELOG.ja.md) · [한국어](CHANGELOG.ko.md) · [返回 README](README.md)
 
 本文件记录 ShandianLink / 闪电云连接器 的功能更新、安全加固与问题修复，随版本发布与推送同步维护。
 
@@ -8,8 +8,117 @@
 
 ## [Unreleased]
 
+## [v0.5.0] - 2026-12-03
+
+### 新增功能
+- **ShandianLink 同步上游 v0.5.0**：合并上游 Aenvo/MuseLink v0.3.1 之后至 v0.5.0 的全部提交（多 Muse 独立令牌、跨设备远程审批、Tailscale Serve、韩语支持等），产品名、标识、图标、更新地址与 Windows + macOS 发布范围保持 fork 原样；存量单令牌 `agent-token` 首次启动时自动无感迁移为 SHA-256 记录，令牌值与权限不变；审批超时统一为 3 分钟。
+- **跨设备远程命令审批控制台**：在 Windows「文件权限」按需开启后，可通过另一台电脑或手机浏览器打开独立的 `/approval` 审批台确认命令，支持「远程优先 / 仅远程 / 双端提醒」弹窗路由、3 分钟一次性配对码与可选独立审批 PIN，避免远程排障时只在本机抢焦点弹窗。
+  - 复用既有 HTTPS 隧道（兼容 Tailscale Serve 仅内网、Tailscale Funnel 与 Cloudflare 命名隧道）挂载 `/approval`，默认关闭并返回 404；拒绝携带 `Authorization` 头的请求，仅使用独立 `HttpOnly; SameSite=Strict` 会话 Cookie（`mas_`）与 `X-ShandianLink-CSRF` 防跨站校验，磁盘文件 `remote-approval.json` 仅存加盐哈希与 10 万次迭代 PIN 哈希（纳入敏感路径保护与 `mas_` 日志脱敏）。
+  - 实时长轮询（`/approval/api/poll` + 6 秒重连宽限租约）自动同步待审批队列、最近 30 条命令执行记录（网页端每页 5 条分页展示）、4 小时目录会话与限时免审批窗口，并提供 L1 级单个 Muse 令牌紧急停用（严禁远程修改或扩大本机 `AccessPolicy` 授权文件夹范围）；桌面端与网页端审批超时统一为 3 分钟（180 秒），并同步更新四语接入说明。
+- **分档限时免审批与只读系统诊断降档**：新增「档位 2 · 沙箱内限时免审批」与「档位 3 · 高风险完全免审批」（支持 15/30/60 分钟预设及 1–24 小时自定义上限），配强风险提醒与免责确认弹窗、双端常驻倒计时警告横幅和一键「收回并中止」，同时将纯只读 Windows 诊断命令降档至会话确认以减少远程排障重复弹窗。
+  - `exec_policy.rs` 将纯只读 `sc query`/`qc`、`reg query`、`wevtutil qe`/`gl`/`el`、`driverquery`、`systeminfo` 及只读 PowerShell 注册表查询调整为 `RiskTier::Session`（新增 `system_diag_readonly` 风险标签），写入/变更/导出与多命令拼接仍保持 `Always`。
+  - 限时免审批按单个 Muse 令牌隔离且严格仅存于内存（重启、暂停连接、关闭命令执行或停用令牌立即清空），档位 2 下高危/非沙箱及混淆/下载即执行命令仍强制人工确认，档位 3 在限时内自动放行该令牌全部命令并保留完整审计记录；桌面端与远程审批台同步四语（简中 / EN / 日本語 / 한국어）并联动托盘提示。
+
+### 问题修复与体验优化
+- **修复「首次配置」指引在更新后重复弹出且收起未隐藏右下角的问题**：在「连接」页点击「收起指引」现可彻底隐藏右下角悬浮指引并清除恢复标记；若配置尚未完成，按钮自动切换为「继续指引」，已完成接入的设备在升级重启后不再弹出首次配置引导。
+  - `App.tsx` 新增 `"hidden"` 状态与 `dismissGuide()`，并依据已有令牌使用记录或文件访问记录自动清理遗留的 `localStorage` 引导标记；`connection.tsx` 与 `overview.tsx` 同步支持「继续指引」四语按钮状态。
+- **日语本地化质量改善**（[#20](https://github.com/Aenvo/MuseLink/pull/20)，感谢 [@ozekimasaki](https://github.com/ozekimasaki)）：日语界面字体栈改为按语言区分的回退栈，修正中文直译的「本機」措辞与连接器名「Muse 本機ファイル」为自然日语，并补齐 README.ja.md 相对英文版与实现缺失的技术细节。
+  - `index.css` 新增 `:lang(ja)` / `:lang(ko)` 字体栈，修复 Windows 上日语・韩语以 Microsoft YaHei 中文字形显示的问题。
+  - `agent-setup.ts` 连接器显示名统一为「Muse ローカルファイル」（英文 Muse Local Files）；`messages.ts` 日语目录 7 处「本機」改为「このコンピューター」，调整翻译腔表述，Tailscale 登录用语统一为「サインイン」。
+  - `README.ja.md` 补回 SHA-256 派生工作区 SID、Windows JobObject 回收托管子进程、4 MiB 分片建议的隧道稳定性理由。
+
+## [v0.4.1] - 2026-12-01
+
+### 新增功能
+- **新增韩语（한국어）界面与文档支持**（[#19](https://github.com/Aenvo/MuseLink/pull/19)，感谢 [@mingyu_wtf](https://x.com/mingyu_wtf) 母语校对）：支持在「设置 → 常规 → 界面语言」切换韩语，系统语言为韩语时自动匹配，并同步补齐韩语 README 与更新日志。
+  - 韩语母语审校覆盖全部 911 条界面文案与 7 个主要界面截图，润色 266 条：统一说明与提示用 `~합니다`、请求用 `~해 주세요`、确认用 `~하시겠습니까?`，替换 91 处偏公文腔的 `~하십시오`，修正「无法打开所选文件夹」「已连接 Cloudflare 边缘」等误译，并统一 `메인 창`、`일시 중지`、`데스크톱`、`인덱스` 等用词。
+  - 前端 `i18n.tsx`、`messages.ts`、`agent-setup.ts`、`settings.tsx`、`logs.tsx`、`changelog-dialog.tsx` 与 Rust 侧 `profile.rs`、`tray.rs`、`lib.rs`、`updater.rs` 均接入 `ko` 语言，新增 `README.ko.md` 与 `CHANGELOG.ko.md`，并在 `generate-release-notes.ps1` 中补齐韩语发版说明优先级与 macOS 提示。
+
+### 问题修复与体验优化
+- **Linux AppImage 命名规范化并支持 AppImageUpdate 增量更新**：发布文件名从 `ShandianLink-<version>-linux-x64.AppImage` 调整为 `ShandianLink-<version>-x86_64.AppImage`，嵌入标准 `gh-releases-zsync` 更新信息并同步发布 `.zsync` 文件。
+  - 更新 `.github/workflows/release.yml`、`generate-updater-manifest.ps1`、`generate-release-notes.ps1` 与全部语言 `README*.md`，在构建后校验/写入 AppImage `.upd_info` 段并同步重签 Minisign `.sig`，随后生成 `ShandianLink-<version>-x86_64.AppImage.zsync` 纳入 `SHA256SUMS.txt` 与 Release 附件。
+
+## [v0.4.0] - 2026-11-30
+
+### 新增功能
+- **多 Muse 独立专用令牌、细粒度分权与名称自动同步**（解决 [#5](https://github.com/Aenvo/MuseLink/issues/5)）：单台设备现可为多个 Muse 分别创建独立专用令牌，支持单独限定操作与目录范围、按令牌启停/轮换/撤销而不连坐，并通过 `POST /agent/v1/client/identity` 自动同步 Muse 名称（本机保留不可被 AI 修改的备注用于审批与审计核对）。
+  - **仅哈希落盘与待接入内存暂存**：新增 `core/agent_tokens.rs` 与 `agent-tokens.json`（纳入敏感路径保护与 Unix `0600` 权限加固），磁盘仅保存 SHA-256 哈希与脱敏短提示（如 `mfa_ab12…xy89`）；新建或单令牌轮换后，明文仅在进程内存中临时保留（绝不落盘），在 Muse 首次连接成功或软件重启前均可直接点击列表行的「复制令牌」并通过隐私剪贴板复制；升级启动时自动将存量明文 `agent-token` 迁移为哈希存储并移除旧明文文件，已有 Muse 连接无缝保持有效；健康自检与本地归属探测改为使用 30 秒内存态单次探针凭证（仅放行 `GET /agent/v1/health`）。
+  - **细粒度权限交集、树形目录子集与跨令牌隔离**：每个令牌在全局文件权限上界内独立配置 `search` / `read` / `write` / `exec` 开关（全局未开启项自动置灰禁用并提供悬停提示）及已授权目录/子目录的树形复选范围（支持直接点击路径在系统文件管理器/访达中打开）；`/agent/v1/roots`、`locations/desktop`、文件读写与搜索均按当前调用令牌取交集（受限搜索自动隔离缓存）；命令执行的作业归属、审批弹窗（展示 Muse 名称、不可被 AI 篡改的本机备注、曾用名提醒、可点击打开的项目目录、一键复制命令按钮与「临时允许此项目」悬停说明）与项目会话免打扰均按 `token_id` 隔离，单令牌停用/轮换/撤销仅中止该令牌名下的任务与会话。
+  - **Muse 名称同步与审计溯源**：新增 `POST /agent/v1/client/identity`（带控制符/BiDi 字符清洗与每分钟 5 次限频），接入说明动态按令牌生效能力裁剪并指引 Muse 首次上报名称、后续改名先征得主人同意再同步；审计日志与 CSV 导出新增 `token_name` / `token_id` 与审批主体预留字段，并在「连接」页提供多令牌列表管理与「设置 → 数据」管理入口（同步中 / 英 / 日三语）。
+
+## [v0.3.4] - 2026-11-29
+
+### 新增功能
+- **macOS Spotlight 快速文件搜索与自动回退**（[#17](https://github.com/Aenvo/MuseLink/pull/17)，感谢 [@Acrabxie](https://github.com/Acrabxie)）：macOS 现优先通过系统 Spotlight（`/usr/bin/mdfind`）在已授权目录内快速检索文件，对 Spotlight 未索引或超出候选上限的目录自动回退内置目录遍历索引。
+  - 新增 `core/spotlight.rs` 并在 `search.rs`、`access_runtime.rs` 接入 `search_spotlight`（游标前缀 `sp-`）：并发读取输出避免管道阻塞、支持请求取消与超时终止、转义引号与通配符、按 `OsStr` 零损解析路径并在大小写敏感卷上保留精确文件名去重；未命中结果时对根目录执行轻量样本覆盖探测并缓存，防止未索引目录静默返回空结果。
+  - 设置页在 macOS 下将就绪状态展示为「Spotlight 索引已就绪」（同步中 / 英 / 日三语），并将 `open_tool_setup("everything")` 调整为平台提示。
+- **Agent 条件写入前置版本校验**：整文件读取与写入接口现在返回基于内容哈希的 `edit_version`，写入时传入 `if_version` 可避免同一实例内的并发编辑静默覆盖。
+  - `/agent/v1/read` 整文件 JSON 响应与 `/agent/v1/write` 成功响应均返回 `sha256-...` 格式的 `edit_version`；写入请求传入 `if_version` 时通过实例内 `file_commits` 独占锁校验当前文件内容哈希，不一致或目标缺失时返回 HTTP 412 提示先重读再合并，显式传 `null` 视作无条件写入，非法格式返回 HTTP 400；已同步更新中 / 英 / 日三语 Muse 接入说明。
+
+### 问题修复与体验优化
+- **Tailscale 诊断信息增强、Unix 路径语义与 macOS CI 覆盖完善**（[#17](https://github.com/Aenvo/MuseLink/pull/17)，感谢 [@Acrabxie](https://github.com/Acrabxie)）：Tailscale 配置解析与命令错误现在会附带工具路径、输出摘要及多行授权提示（含 Funnel 一次性授权链接），macOS / Linux 允许合法 Unix 文件名并补齐符号链接逃逸测试与 macOS Universal 双架构 CI 检查。
+  - `tunnel.rs` 的 `run_cli` 在命令失败时保留最多 3 行非空 stderr（或 stdout 兜底），JSON 解析失败时附带工具路径与截断后的原始输出摘要，同时保留对官方 `Tailscale.app` 与 Homebrew CLI 的发现并新增 `~/.local/bin` 兜底候选。
+  - `path_guard.rs` 将反斜杠分隔符、盘符/UNC、ADS 冒号、尾部点空格与 Windows 保留设备名限定为 Windows 专属检查，并在 `api.rs` 为 macOS / Linux 启用无提权 `symlink_escape` 逃逸回归测试；`build.rs` 补充监听 `icons/icon.icns`，CI（`.github/workflows/windows.yml`）的 macOS 任务同步增加 `aarch64-apple-darwin` 与 `x86_64-apple-darwin` 目标校验。
+- **连接断网持续退避恢复与 Cloudflare 边缘就绪诊断**：临时网络故障不再在重试 5 次后永久停摆，端口或映射冲突支持处理后一键「立即重试」，Cloudflare 命名隧道可真实反映边缘连接状态与错误类别。
+  - 移除 supervisor 的 5 次重试硬上限，按 `15s → 30s → 60s → 120s` 退避持续恢复，并区分配置/端口冲突（`Health::Conflict` 暂停自动重试）与临时故障；`toggle(true)` 在维护或退出阶段返回明确提示。
+  - 托管的 `cloudflared` 显式启用 `--loglevel info --metrics 127.0.0.1:0`，启动后给予短暂就绪等待并探测本地 `/ready`（`readyConnections > 0`），仅保留脱敏后的 DNS / 边缘 / 本地回源错误分类与时间戳，且在异常退出自动重启期间保留最近一次诊断直至边缘恢复就绪；连接页新增统一风格的进程、边缘连接、本机验证时间与「立即重试」状态区。
+- **独立轻量鉴权健康探测**：本机归属探测与入口连接验证改为使用固定体积的鉴权健康接口，不再因授权目录数量庞大而触发响应大小上限误判。
+  - 新增 `GET /agent/v1/health`（返回 `{"ok": true, "version": "1"}`）以及旧版 `GET /api/health?compact=1`，并同步接入 `probe_owned_agent_api`、`probe_owned_api` 与 `test_public_connection`（仍纳入审计且不计入文件活动统计）。
+- **跨平台首次指引、主机名建议与命令执行平台门禁**：macOS / Linux 上可自动建议主机名并打开对应系统的 Tailscale 帮助文档，同时仅在 Windows 且具备可读写授权范围时向 Muse 公布命令执行能力。
+  - `suggested_device_name` 在 Unix 平台通过 `libc::gethostname` 获取建议设备名，`open_tool_setup` 补齐 Linux Tailscale 下载与安装文档入口，首次指引改为按系统与连接方式（Funnel / Serve / Cloudflare）展示准确说明。
+  - 新增 `ExecRuntime::available` 与快照 `exec_supported` / `exec_available` 字段（与用户开关偏好 `exec_enabled` 清晰分离），`GET /agent/v1/roots` 新增 `exec` 布尔字段，非 Windows 启动时自动关闭旧残留偏好并拒绝开启命令执行。
+- **大小写敏感卷目录按文件系统对象去重**：选择授权文件夹时按实际目录对象标识去重，不再按路径小写字符串合并，大小写敏感卷上的 `Project` 与 `project` 可独立授权。
+  - 在 `core/handle` 中提供瞬态 `(volume, object)` 目录对象标识比对，供 `pick_directory` 保留重复选择时的既有路径拼写并在 `AccessRuntime::validate` 拦截重复指向同一目录的别名（不变更配置文件版本）。
+- **修复启动时自动检查更新被提前取消导致无法弹出新版本通知的问题**：全平台（macOS / Windows / Linux）打开应用后现在会稳定自动检查新版本并第一时间提示，长期驻留托盘或从休眠/断网恢复后也会按冷却周期自动复查。
+  - 修复前端 `useUpdater` 依赖整份 `snapshot` 对象并在 4 秒定时器触发前提前置位 `autoChecked` 的竞态缺陷（此前启动阶段 `bridge-snapshot` 推送或 1.5s 索引轮询会触发 cleanup 取消定时器，导致首次自动检查永久失效）。
+  - 抽离纯调度模块 `updater-schedule.ts` 接入窗口可见性、冷却周期（成功后 6 小时、静默失败后 10 分钟）、网络 `online` 恢复补查与焦点恢复检查；窗口隐藏到托盘时不运行后台定时器，静默复查失败不再擦除已发现的新版本状态，且静默检查在途时点击「检查更新」会复用同一请求并升级为手动反馈。
+  - 在顶部导航栏「关于」页签新增新版本指示圆点，与右下角更新浮窗互补；同时在后端 `updater.rs` 补齐非 200 状态码、读取中断与清单解析失败的运行日志，并为开发模式本地回环 Mock 增加跨平台 `auto_update_check_enabled` 验收开关（正式构建编译期恒定关闭）。
+
 ### 安全与稳定性加固
-- **扩大默认读取保护范围**：`.npmrc`、`.pypirc` 由仅写保护升级为读 / 搜索 / 写全面保护；新增对 `.docker`、`.kube`、`.azure`、gcloud 凭证目录以及各平台浏览器凭证库的默认保护（Windows：Chrome / Edge 的 `User Data` 与 Firefox 的 `Profiles`；macOS：Application Support 下的 Chrome / Edge / Firefox，配合既有 `~/Library/Keychains` 保护；Linux：`google-chrome` / `chromium` / `microsoft-edge` 与 `.mozilla/firefox`），避免磁盘授权或主目录授权时令牌与登录数据被读取。
+- **命令执行授权收紧与启动前重校验**（[#18](https://github.com/Aenvo/MuseLink/pull/18)）：保存并收紧文件授权后，失去授权项目的待审批请求、会话免打扰与运行中命令（含子进程树）会立即停止，其他仍获授权的项目不受影响。
+  - 在 `AccessRuntime::save_and_reconcile` 写锁内同步调用 `ExecRuntime::reconcile_access`，按目录范围精准撤销失权会话、拒绝待审批并取消运行中作业；并在 `run_process` 真正拉起子进程前持有 `legacy_requests` 读锁再次校验工作区授权，消除审批通过到进程启动之间的竞态窗口；同步收紧敏感写保护目录对 `Operation::Write` 权限的校验。
+- **Linux / macOS 凭证目录与令牌文件权限加固**（[#18](https://github.com/Aenvo/MuseLink/pull/18)）：Unix 平台上 `~/.muse-bridge` 专用目录（`0700`）与令牌文件（`0600`）默认仅允许当前用户访问，旧版本升级后加载时自动收紧权限且保持令牌不变。
+  - 新增 `core/token/private.rs`，通过 `O_DIRECTORY | O_NOFOLLOW`、`openat` / `renameat` 句柄相对操作与 `nlink == 1` / UID 校验拒绝符号链接、硬链接和跨用户凭证文件；macOS 侧在存在扩展 ACL 时自动清理并兼容不支持 ACL 的文件系统；`load_agent_token` 在读取或校验失败时显式阻断启动，避免静默回退旧版迁移。
+- **保留手动及外部修改的 Tailscale Serve / Funnel 映射**（[#18](https://github.com/Aenvo/MuseLink/pull/18)）：复用已有手动映射时，暂停或退出连接仅停止本地文件服务并保留手动映射，不再误删用户原有配置。
+  - 将隧道归属模型拆分为 `Borrowed` 与 `Created(mapping)` 并升级持久化文件至 `tunnel-owner-v2.json`（旧版 `tunnel-owner.json` 不再作为自动清理依据）；`stop()` 仅在确认端口映射与本次创建快照一致时执行 `off`，若映射为借用或已被外部修改则完整保留并向界面反馈对应提示。
+- **旧版 `/api/write` 强制要求显式传入字符串 `content`**（[#18](https://github.com/Aenvo/MuseLink/pull/18)）：缺少 `content` 字段的旧版写入请求将返回 HTTP 400 并保留原文件，避免异常客户端意外将已有文件清空为 0 字节（写入空文件需显式传入 `"content": ""`）。
+- **发布工作流锁定已核验标签提交**（[#18](https://github.com/Aenvo/MuseLink/pull/18)）：标签推送与手动触发的 Release 流程均先核验标签、三份清单版本与多语言日志，再固定从同一提交构建三平台资产、更新清单与发布说明，并在创建 Draft Release 前复核远端标签未漂移。
+  - 新增 `muse-connector/scripts/resolve-release-source.ps1` 与回归测试 `muse-connector/tests/release_source.py`；`generate-release-notes.ps1` 将发布正文文档链接固定到对应提交 SHA，CI（`.github/workflows/windows.yml`）同步补齐 Linux / macOS Rust 测试与发布源解析测试。
+
+## [v0.3.3] - 2026-11-28
+
+### 优化与新增
+- **新增 Tailscale Serve（仅 Tailnet 内网）连接方式与可配置 HTTPS 端口**：当 Muse 与目标设备位于同一 Tailnet 时，可在「连接」页切换为 Tailscale Serve 自动托管纯内网 HTTPS 转发、消除手动配置 `tailscale serve` 的黄色报警，并支持自定义对外 HTTPS 端口以避开 443 端口冲突。
+  - 新增 `tailscale_serve` 提供方与 `https_port` 配置（`tunnel.rs`、`profile.rs`、`service.rs`）：Tailscale Funnel 支持 `443`（默认）/ `8443` / `10000`，Tailscale Serve 支持 `443` / `8443` / `10000` 及 `1–65535` 自定义端口；自动托管 `--https=<port>` 启停与按端口隔离的独占检查，不干涉其他端口上的既有服务，并无缝复用同端口手动 `tailscale serve`（443 省略端口、非 443 自动保留 `:port`）。
+  - **双向防误暴露保护**：在 `Tailscale Funnel` 模式下检测到所选端口已存在同目标纯内网 `tailscale serve` 映射时，拒绝自动覆盖升级为公网 Funnel 并给出切换指引；在 `Tailscale Serve` 模式下检测到该端口已开启公网 Funnel 时，同样拒绝按纯内网接管。
+  - 连接页新增 HTTPS 端口选择器、常显提供方说明与 `Tailscale Serve` 内网说明卡片（内置 MagicDNS / HTTPS Certificates 悬停解释与 Tailscale DNS 管理台快捷入口）；概览页、首次配置指引与入口健康测试同步适配 Tailnet 语境与中 / 英 / 日三语文案。
+
+### 安全与稳定性加固
+- **加固命令审批的混淆命令与远程下载即执行检测**（[#15](https://github.com/Aenvo/MuseLink/pull/15)，感谢 [@KammyAugust11](https://github.com/KammyAugust11)）：命令审批新增识别 PowerShell `-EncodedCommand` 各类前缀缩写与常见下载即执行（download cradle）模式，命中时始终强制单次确认，避免绕过会话级免打扰。
+  - 覆盖 PowerShell `-EncodedCommand` 的长前缀（`-enc` / `-enco` 等）与 `-ec`，并将 `-e` / `-en` 等短缩写限定于 `powershell` / `pwsh` 调用上下文，避免误伤 `pip install -e .`、`rg -e`、`node -e` 等常规开发命令。
+  - 新增 `download_cradle` 风险标签及三语审批弹窗文案，拦截 `Net.WebClient`（`DownloadString` / `DownloadData` / `DownloadFile`）以及 `Invoke-WebRequest` / `iwr` / `Invoke-RestMethod` / `irm` / `curl` / `wget` 结合 `iex` 或管道送入解释器执行的命令；单纯下载到文件保持原审批级别。
+- **受控命令子进程默认剥离凭证类环境变量**（[#14](https://github.com/Aenvo/MuseLink/pull/14)，感谢 [@KammyAugust11](https://github.com/KammyAugust11)）：构建沙箱子进程环境块时自动剔除常见第三方令牌与密钥类环境变量，避免宿主环境凭证被代理执行的命令读取。
+  - 新增平台无关模块 `core/env_scrub.rs` 并在 `sandbox.rs` 的 `build_clean_env` 接入，仅按变量名大小写不敏感匹配常见精确清单（如 `GITHUB_TOKEN`、`AWS_SECRET_ACCESS_KEY`、`OPENAI_API_KEY` 等）与敏感子串（`TOKEN` / `SECRET` / `PASSWORD` / `PASSWD` / `API_KEY` / `APIKEY` / `PRIVATE_KEY` / `ACCESS_KEY` / `CREDENTIAL`），绝不读取或记录变量值；`PATH`、`SystemRoot`、`TEMP` 等运行必需变量不受影响。
+- **发布产物增加构建来源证明**（[#16](https://github.com/Aenvo/MuseLink/pull/16)，感谢 [@KammyAugust11](https://github.com/KammyAugust11)）：发布工作流为 Windows / Linux / macOS 三个平台的发布资产生成 GitHub 构建来源证明（build provenance attestation），用户可通过 `gh attestation verify` 校验下载的二进制确实由本仓库源码在 GitHub Actions 中构建，未被替换或篡改。
+
+## [v0.3.2] - 2026-11-28
+
+### 优化与新增
+- **首次启动自动匹配系统语言（非中 / 日环境默认英文）**：新用户首次打开将自动识别系统语言（中文简繁归属简体中文、日语显示日本語、其余语言统一回退 English），在「设置 → 常规」手动切换后保持固定。
+  - **三平台原生系统语言探测**：Windows 通过 `GetUserPreferredUILanguages` / `GetUserDefaultLocaleName` 读取显示语言偏好；macOS 通过 `NSLocale.preferredLanguages` 读取系统语言列表（不依赖 Finder 启动缺失的 `LANG`）；Linux 按 `LC_ALL` → `LC_MESSAGES` → `LANG` 与 `LANGUAGE` 规范解析（`C` / `POSIX` 稳定回退英文）。
+  - **无闪屏与首次配置保护**：首次自动探测仅在内存生效，不提前写入 `desktop-state.json`，避免干扰新用户首次配置引导；同步将窗口默认标题、HTML 初始属性、前端首帧兜底与 Windows NSIS 安装器回退语言调整为按系统优先并默认英文。
+- **更新日志阅读分层与原生日语日志支持**：应用内「关于 → 更新日志 / 更新详情」弹窗默认只展示精炼重点并支持按版本一键展开细节，日语界面改为直接展示原生日语更新日志。
+  - 新增 `CHANGELOG.ja.md`，日语界面弹窗与 GitHub 链接不再回退英文。
+  - 发布与 CI 工作流升级为自动扫描仓库全部 `CHANGELOG*.md` 与 `README*.md`，自动校验多语言版本一致性并生成全语种 GitHub Release 说明，便于后续零配置扩展新语言。
+
+### 安全与稳定性加固
+- **旧版 `/api` 兼容接口改为默认关闭并支持在「设置 → 兼容性」按需开启**（[#10](https://github.com/Aenvo/MuseLink/pull/10)，感谢 [@KammyAugust11](https://github.com/KammyAugust11)）：新安装与已迁移至新版 Muse 专用令牌的用户默认仅暴露 `/agent/v1`，大幅收紧公网令牌暴露面；纯旧版 File Bridge 存量用户升级后自动保持兼容不中断。
+  - **精准升级迁移与首次配置保护**：未显式配置 `legacy_api_enabled` 时，仅对已存在旧版 `config.json` + `token` 且尚未启用 `agent-token` 的纯旧版用户自动保持开启（不提前写入 `desktop-state.json`，保留首次引导状态）；文件夹模式新用户不再自动生成旧版 `config.json` 与 `token`。
+  - **设置页「兼容性」卡片与完整闭环**：新增「设置 → 兼容性」开关（仅允许在已有旧配置或已保存「指定文件夹」授权时开启，不向整机磁盘模式放开）以及旧版文件令牌轮换与目录定位入口；关闭时保留本地旧令牌文件，且在双表面均关闭时自动暂停连接。
+  - **表面对齐与限流/统计一致性**：关闭旧表面时所有 `/api/*` 在鉴权前直接返回 404 且不污染概览文件活动统计，同时保留未鉴权限流保护；内置归属健康探针改为优先校验 `/agent/v1/roots` 协议体，接管旧系统（`takeover_legacy`）时自动开启旧表面并在回滚时还原。
+- **扩大默认敏感凭证保护范围**（[#9](https://github.com/Aenvo/MuseLink/pull/9)，感谢 [@KammyAugust11](https://github.com/KammyAugust11)）：新增对主流云/容器凭证目录与浏览器登录数据目录的默认保护，即使开启整盘或主目录授权也不会被读取或搜索。
+  - `.npmrc`、`.pypirc` 由仅写保护升级为读 / 搜索 / 写全面保护，并新增 `.docker`、`.kube`、`.azure` 与 gcloud 凭证目录默认保护。
+  - 新增各平台浏览器凭证库默认保护：Windows（Chrome / Edge `User Data`、Firefox `Profiles`）、macOS（Application Support 下 Chrome / Edge / Firefox，配合既有 `~/Library/Keychains` 保护）、Linux（`google-chrome` / `chromium` / `microsoft-edge`、`.mozilla/firefox`）。
 
 ## [v0.3.1] - 2026-11-27
 
@@ -19,82 +128,80 @@
 - **不再提供 Linux 构建**：本版起仅发布 Windows 与 macOS 安装包，下载页按平台分类。
 
 ### 问题修复与跨平台适配
-- **修复 macOS / Linux「复制专用令牌」必定失败以及 Windows 剪贴板短暂占用导致复制失败的问题**：
-  - **macOS 原生隐私剪贴板**：通过 AppKit `NSPasteboard` 实现令牌复制，写入 `org.nspasteboard.ConcealedType`、`org.nspasteboard.TransientType` 标记并启用 `CurrentHostOnly` 选项，防止令牌被剪贴板历史工具记录或通过通用剪贴板跨设备同步。
+- **修复全平台「复制专用令牌」失败的问题**（[#12](https://github.com/Aenvo/MuseLink/pull/12)）：macOS 改用原生隐私剪贴板、Linux 接入系统剪贴板工具、Windows 增加竞态重试，并透出具体失败原因。
+  - **macOS 原生隐私剪贴板**：通过 AppKit `NSPasteboard` 写入 `org.nspasteboard.ConcealedType`、`org.nspasteboard.TransientType` 标记并启用 `CurrentHostOnly`，防止令牌进入剪贴板历史或通用剪贴板跨设备同步。
   - **Linux 剪贴板支持**：支持通过 `wl-copy` / `xclip` / `xsel` 标准输入安全写入系统剪贴板（不经命令行参数传递令牌，并隔离后台守护进程输出管道）。
-  - **Windows 剪贴板稳定性与隐私加固**：为 `OpenClipboard` 增加短退避重试（缓解刚复制完接入说明后剪贴板被系统剪贴板历史/第三方工具瞬时占用的竞态失败），并补全 4 字节 `DWORD(0)` 的 `CanIncludeInClipboardHistory` 与 `CanUploadClipboardData` 隐私标记。
-  - **透出真实错误诊断**：新手指引与接入说明卡片复制令牌失败时展示具体失败原因（同步中/英/日三语），同时保留「定位令牌文件」兜底入口。
-- **修复 macOS / Linux「管理本机磁盘（整机授权）」全部返回 403 且无法读取桌面的问题**：
-  - **实现 Unix 本地根目录发现与校验**：`fixed_local_roots()` 在 macOS 与 Linux 上返回本机系统根目录 `root`（`/`），更新磁盘别名校验与前端磁盘选择器显示（「系统根目录（/）」），并在后端校验中拒绝空的整机根映射，彻底修复 `/agent/v1/roots` 为空与 `/agent/v1/locations/desktop` 返回 403 的问题。
-  - **补齐 macOS / Linux 安全保护与搜索索引边界**：新增 macOS `~/Library/Keychains` 读写搜全保护，以及 macOS/Linux 系统目录、开机自启项（`~/Library/LaunchAgents`、`.config/autostart`）、登录 Shell 脚本（`.zprofile` / `.zshenv` / `.bash_profile`）与 `.app` 应用包的默认写保护；后台搜索索引自动跳过 macOS `/System`（避免重复扫描 `/System/Volumes/Data`）、`/Library`、`/Applications`、`/usr`、`/bin`、`/sbin`、`/private`、`~/Library`（避免触发 iCloud 云盘与第三方 App 容器等延迟隐私弹窗）、照片图库、`/dev`、虚拟目录及非本地挂载卷，以及 Linux `/proc`、`/sys`、`/dev`、`/run`（均不影响直接按路径读取）。
-  - **优化 macOS 隐私权限（TCC）体验与接口报错**：预热索引前主动探测桌面/文稿/下载以消除弹窗间的长时间等待；在 macOS 整机授权界面新增「打开完全磁盘访问权限设置」一键直达按钮；更新三语接入说明中的跨平台桌面表述，并在操作系统拒绝目录访问（`PermissionDenied`）时返回带操作引导的 HTTP 403 响应。
+  - **Windows 剪贴板稳定性与隐私加固**：为 `OpenClipboard` 增加短退避重试，缓解剪贴板历史或第三方工具瞬时占用的竞态失败，并补全 4 字节 `DWORD(0)` 隐私标记（`CanIncludeInClipboardHistory`、`CanUploadClipboardData`）。
+  - **透出真实错误诊断**：新手指引与接入说明卡片复制令牌失败时展示具体原因（同步中 / 英 / 日三语），同时保留「定位令牌文件」兜底入口。
+- **修复 macOS / Linux「管理本机磁盘（整机授权）」返回 403 且无法读取桌面的问题**（[#12](https://github.com/Aenvo/MuseLink/pull/12)）：支持识别系统根目录 `/`，补齐敏感路径保护并优化 macOS 权限引导。
+  - **实现 Unix 本地根目录发现与校验**：`fixed_local_roots()` 在 macOS 与 Linux 上返回本机系统根目录 `root`（`/`），更新磁盘别名校验与前端磁盘选择器（「系统根目录（/）」），并拒绝空的整机根映射，修复 `/agent/v1/roots` 为空与 `/agent/v1/locations/desktop` 返回 403 的问题。
+  - **补齐 macOS / Linux 安全保护与搜索索引边界**：新增 macOS `~/Library/Keychains` 全保护及系统目录、开机自启项（`~/Library/LaunchAgents`、`.config/autostart`）、登录 Shell 脚本（`.zprofile` / `.zshenv` / `.bash_profile`）与 `.app` 应用包的默认写保护；后台搜索索引自动跳过 macOS `/System`、`/Library`、`/Applications`、`/usr`、`/bin`、`/sbin`、`/private`、`~/Library`（避免触发 iCloud 与 App 容器隐私弹窗风暴）、照片图库、`/dev` 及非本地挂载卷，以及 Linux `/proc`、`/sys`、`/dev`、`/run`（不影响直接按路径读取）。
+  - **优化 macOS 隐私权限（TCC）体验与接口报错**：预热索引前主动探测桌面 / 文稿 / 下载以消除弹窗间长等待；macOS 整机授权界面新增「打开完全磁盘访问权限设置」一键直达按钮；更新三语接入说明桌面表述，并在 `PermissionDenied` 时返回带操作引导的 HTTP 403。
+- **修正文档中 Windows 沙箱边界描述并同步三语元数据**（[#11](https://github.com/Aenvo/MuseLink/pull/11)，感谢 [@KammyAugust11](https://github.com/KammyAugust11)）：更正 README 中沙箱超时机制与 `Everyone` / `RESTRICTED` SID 写入范围说明，并同步中 / 英 / 日三语 README 顶部简介、平台徽章与包元数据。
 
 ## [v0.3.0] - 2026-11-27
 
 ### 新增功能
-- **应用内自动更新与同步更新日志**：
-  - **一键检查与重启更新（Windows 安装版 & Linux AppImage）**：支持启动静默检查与「关于 → 检查更新」手动检查，通过 GitHub Releases 静态 `latest.json` 与编译期固化的 Minisign 公钥验签（不走受限 REST API）；发现新版本时在右下角弹出可关闭的新版本提醒浮窗，下载与验签阶段保持现有连接不断流并展示绿色实时进度条，确认安装后安全停服（含释放 Windows 随包 `Everything.exe` 文件锁）并自动重启完成升级；Windows 免安装便携版、Linux `.deb` 与 macOS/源码构建统一通过静态 `latest.json` 比对版本号，正常提供新版本提醒、更新详情与直达 GitHub Releases 下载。
-  - **内嵌更新日志与更新详情弹窗**：「关于」页按钮调整为纯文字「更新日志」、「GitHub」与「检查更新」；点击「更新日志」或右下角浮窗的「更新详情」均在应用内弹窗展示，随界面语言自动切换（日语回退英文日志）、自动过滤未发布草稿与跨语言导航头，采用本地内嵌秒开 + 后台静默同步 GitHub 最新日志（并以 `latest.json` 更新说明兜底），标题栏附外链图标直达 GitHub。
-  - **三平台自动发布流水线**：新增 `.github/workflows/release.yml` 与 `generate-updater-manifest.ps1`，推送 `v*` 标签后并行在 Windows、Ubuntu 22.04 与 macOS 上运行测试，自动打包 Windows 便携版、签名 NSIS 安装包、Linux 签名 AppImage / `.deb` 与 macOS Universal `.dmg` / `.app.zip`，统一生成双平台自动更新清单 `latest.json` 与全产物 `SHA256SUMS.txt` 挂载至 Draft Release。
-- **Linux 支持**：ShandianLink 现已可在 Linux 上构建和运行，覆盖文件 API（列出 / 读取 / 写入 / 新建文件夹）与 Tailscale / Cloudflare 隧道配置。本机命令执行仍仅支持 Windows。
-- **macOS 支持**：ShandianLink 现已可在 macOS（Apple Silicon & Intel）上运行，覆盖文件 API（列出 / 读取 / 写入 / 新建文件夹）与 Tailscale / Cloudflare 隧道配置（自动发现 Tailscale 应用包与 Homebrew 安装），并提供 Universal `.dmg` 与 `.app.zip` 预构建包。本机命令执行仍仅支持 Windows；macOS 包未做 Apple 签名/公证，首次打开需在「系统设置 → 隐私与安全性」中放行。
-- **日语本地化**：新增日语（`ja`）语言选项，界面全部文本（含自动更新与更新日志弹窗）、托盘与接入说明均支持日语显示，可在「设置 → 常规」中切换；并新增日语 README 与界面预览图。
+- **应用内自动更新与内嵌更新日志**：支持启动静默检查、签名验签一键更新（Windows 安装版 & Linux AppImage），以及应用内查看同步更新日志。
+  - **一键检查与重启更新**：通过 GitHub Releases 静态 `latest.json` 与编译期固化 Minisign 公钥验签（不走受限 REST API）；右下角弹出可关闭的新版本提醒，下载验签期间保持连接不断流并展示绿色进度条，确认安装后安全停服（含释放 Windows `Everything.exe` 文件锁）并自动重启；Windows 便携版、Linux `.deb` 与 macOS / 源码构建通过同一 `latest.json` 提供版本提醒、更新详情与下载直达。
+  - **内嵌更新日志弹窗**：「关于」页提供「更新日志」「GitHub」「检查更新」入口，弹窗随界面语言自动切换、本地秒开并后台同步 GitHub 最新日志，标题栏附外链直达 GitHub。
+  - **三平台自动发布流水线**：新增 `.github/workflows/release.yml` 与 `generate-updater-manifest.ps1`，打 `v*` 标签后并行构建与校验三平台产物并生成 `latest.json` 与 `SHA256SUMS.txt`。
+- **支持 Linux 与 macOS（Apple Silicon & Intel）**（[#3](https://github.com/Aenvo/MuseLink/pull/3)、[#7](https://github.com/Aenvo/MuseLink/pull/7)，感谢 [@eightman999](https://github.com/eightman999)；解决 [#6](https://github.com/Aenvo/MuseLink/issues/6)）：现可在三平台使用完整文件 API 与 Tailscale / Cloudflare 隧道配置，并提供预构建安装包。
+  - **Linux 支持**：覆盖文件 API（搜索 / 列表 / 读取 / 写入 / 建目录）与隧道配置，提供签名 AppImage 与 `.deb` 包；本机命令执行仍仅支持 Windows。
+  - **macOS 支持**：提供 Universal `.dmg` 与 `.app.zip` 预构建包，自动发现 `Tailscale.app` 与 Homebrew 安装；未做 Apple 公证，首次打开需在「系统设置 → 隐私与安全性」中放行；本机命令执行仍仅支持 Windows。
+- **新增日语界面（`ja`）**（[#8](https://github.com/Aenvo/MuseLink/pull/8)，感谢 [@eightman999](https://github.com/eightman999)）：界面文案、托盘、接入说明与 README 全面支持日语，可在「设置 → 常规」切换。
 
 ## [v0.2.2] - 2026-11-27
 
 ### 优化与新增
-- **大幅提升 `/agent/v1/read` 读取上限并支持分片读取与原始二进制直传（解决 #4）**：
-  - **整文件 JSON 读取上限提升至 10 MiB**：原 2 MiB 上限提升至 10 MiB（与写入上限对齐），老连接器无需修改配置即可直接读取常见高分辨率图片；超限返回 HTTP `413` 并附带 `size`、`max_bytes`、`chunked_supported`、`recommended_limit`、`raw_supported` 与 `recommended_raw_limit` 引导分片重试；旧版 `/api/read` 仍保持 2 MiB 兼容。
-  - **支持 `offset` / `limit` 分片读取（无总文件大小硬上限）**：在同一已校验操作系统句柄上按字节偏移分段读取，JSON 分片默认 2 MiB、单片上限 4 MiB，返回 `offset`、`bytes_read`、`total_size`、`next_offset`、`has_more` 与 `etag`；支持 `if_match` 查询参数或 `If-Match` 请求头（兼容带引号的 `ETag`），若读取中途文件发生变更返回 HTTP `409`。
-  - **支持 `raw=1` 原始二进制直传**：直接返回对应 `Content-Type` 的原始字节流（无 Base64 33% 膨胀，实测经公网隧道提速约 40%，单次上限 32 MiB，支持与 `offset`/`limit` 组合分片），通过 `ETag` 与 `X-File-*` 响应头提供完整分片元信息。
-  - **更新 Muse 接入说明（Prompt）**：同步更新中英文接入说明，指导 Muse 读取图片/二进制文件时优先使用 `raw=1`、大文件按 4 MiB 分片（或 JSON 2 MiB 分片）读取并按片重试。
+- **大幅提升文件读取上限，新增分片读取与原始二进制直传**（解决 [#4](https://github.com/Aenvo/MuseLink/issues/4)）：整文件读取上限提至 10 MiB，大文件与图片支持分片及无膨胀高速传输。
+  - **整文件 JSON 读取上限提升至 10 MiB**：与写入上限对齐，现有配置即可直接读取高分辨率图片；超限返回 HTTP `413` 并附带分片与 `raw` 建议字段；旧版 `/api/read` 保持 2 MiB 兼容。
+  - **支持 `offset` / `limit` 分片读取（无总文件大小硬上限）**：在同一已校验操作系统句柄上按字节偏移分段读取，JSON 默认 2 MiB（单片上限 4 MiB），返回 `etag` 并支持 `if_match` / `If-Match`（中途文件变更返回 HTTP `409`）。
+  - **支持 `raw=1` 原始二进制直传**：直接返回原始字节流与对应 `Content-Type`，消除 Base64 33% 膨胀（经公网隧道实测提速约 40%，单次上限 32 MiB，支持与分片组合），附带 `ETag` 与 `X-File-*` 响应头。
+  - **更新 Muse 接入说明（Prompt）**：同步指导 Muse 读取图片/二进制优先使用 `raw=1` 并对大文件按片重试。
 
 ## [v0.2.1] - 2026-11-25
 
 ### 优化与新增
-- **桌面界面全面改版与信息架构重构**：
-  - **组件视觉升级**：`Switch` 开启态升级为鲜明绿色（`#48C52C`）+ 白色滑块；`Input`、`Select` 与概览公网地址框统一调整为透明底仅描边风格，悬停时描边平滑提亮；日志搜索框新增内置放大镜图标与「查找记录…」占位提示；危险操作（撤销令牌、收回会话授权）使用红色语义强调；全站卡片与表单间距统一校准。
-  - **连接页与首次配置重构**：顶部独立「指引 / 开始指引」卡片，设备名称改为清爽的行内布局，将「Muse 接入说明」（复制说明/复制专用令牌）整合至连接页底部，操作按钮左主右次排布更清晰；首次配置浮窗第 3 步将「复制接入说明」与「复制专用令牌」并排置于正文操作区，底部专注流程推进。
-  - **文件权限页聚焦**：将「保存授权」提至卡片标题栏右侧，移除原索引与令牌运维杂项，专注权限范围与本机命令执行开关。
-  - **日志页精简**：将时间范围筛选提至一级筛选条，与结果、类型、带图标搜索框单行排布，右上角保留单一「暂停同步 / 继续同步」主按钮。
-  - **设置页重构为「常规」与「数据」两大板块**：统一收纳本机数据、本机文件索引（状态·占用、清除/重建、打开索引目录）、日志数据（实时磁盘占用、一键清除日志、筛选导出、打开目录）与本机令牌（撤销、轮换、打开目录）。
-  - **优化启动与托盘行为**：开机自启默认关闭，开启自启后登录 Windows 时通过 `--autostart` 静默启动到托盘；平时手动打开程序正常弹出主窗口；「设置 → 常规」改为可配置的「关闭时最小化到托盘」（默认开启，关闭该项后点窗口关闭按钮直接安全退出程序）。
-- **移除 Cloudflare 临时隧道（Quick Tunnel）**：该路径在实际接入 Muse 时会被边缘策略拦截且地址不固定，现已从前端与后端彻底移除，统一聚焦 Tailscale Funnel 与 Cloudflare 命名隧道（自有域名）；旧配置中若曾保存 `cloudflare_quick` 会自动平滑回退到 Tailscale Funnel。
-- **命令审批与执行状态实时长轮询**：`GET /agent/v1/exec/{job_id}` 新增可选参数 `?wait_ms=`（默认 `0` 保持兼容，上限 `25000` ms，推荐 `20000` ms），异步等待期间不占用请求槽位与权限锁；在本机弹窗点击「允许」或「拒绝」、审批超时或命令结束时毫秒级即时唤醒返回，无需再切回聊天手动通知 Muse。
-- **更新 Muse 接入说明（Prompt）**：同步更新中英文接入说明，明确指导 Muse 在收到 `awaiting_approval` 或 `running` 状态时保持工作流不中断，直接使用 `?wait_ms=20000` 持续轮询至终态，并内置 `expired` / `denied` 处理与连续轮询上限兜底（已有连接器用户可重新复制接入说明发送给 Muse 更新指令）。
-- **审批弹窗倒计时归零防误点**：审批倒计时归零后自动禁用操作按钮，避免超时瞬间误触发。
-- **可筛选日志导出与日志目录直达**：在「设置 → 数据 → 日志数据」提供「清除日志」「导出日志」弹窗与「打开目录」入口；支持按日志范围（全部日志 / 文件操作 / 命令执行 / 全部访问 / 运行日志）、结果、时间范围与关键词筛选导出为 `JSONL` 或 `CSV`（UTF-8 BOM），经系统保存对话框写入并做双重令牌脱敏兜底；「打开目录」直接定位本机日志文件与 10 MiB 轮转历史。
-- **开源许可证与合规补齐**：新增仓库根目录 [LICENSE](LICENSE)（MIT License），同步 `package.json`、`Cargo.toml`、中英文 README、第三方组件声明及安装包/便携版随附许可证。
+- **桌面界面全面改版与信息架构重构**：统一控件视觉与间距，理顺连接、文件权限、日志与设置四大页面结构。
+  - **组件视觉升级**：`Switch` 开启态升级为 `#48C52C` 绿色配白色滑块；`Input`、`Select` 与公网地址框统一为透明描边风格；日志搜索框内置放大镜图标；危险操作使用红色语义强调。
+  - **连接页与首次配置重构**：顶部独立「指引 / 开始指引」卡片，设备名称改为行内布局，「Muse 接入说明」整合至连接页底部，首次配置第 3 步并排展示「复制接入说明」与「复制专用令牌」。
+  - **文件权限与日志页聚焦**：「保存授权」提至卡片标题栏右侧；日志页将时间范围筛选提至一级单行筛选条，右上角聚焦单一「暂停同步 / 继续同步」按钮。
+  - **设置页重组为「常规」与「数据」**：统一收纳本机数据、文件索引、日志数据与本机令牌维护入口。
+  - **优化启动与托盘行为**：开机自启默认关闭，开启后通过 `--autostart` 静默启动到托盘，手动启动始终打开主窗口；新增可配置的「关闭时最小化到托盘」（默认开启）。
+- **命令审批支持实时长轮询**：审批通过、拒绝或命令结束后立即返回结果，无需切回聊天手动通知 Muse。
+  - `GET /agent/v1/exec/{job_id}` 新增 `?wait_ms=` 参数（默认 `0`、上限 `25000` ms、推荐 `20000` ms），异步等待不占用请求槽位与权限锁。
+  - 同步更新 Muse 接入说明，指导持续轮询至终态并内置 `expired` / `denied` 与轮询上限兜底；审批倒计时归零后自动禁用按钮防误点。
+- **新增可筛选日志导出与目录直达**：支持按范围、结果、时间与关键词导出脱敏后的 `JSONL` 或 `CSV`，并可一键定位本地日志文件。
+  - 入口位于「设置 → 数据 → 日志数据」，支持「清除日志」「导出日志」与「打开目录」（定位 10 MiB 轮转日志），导出使用 UTF-8 BOM 并做双重令牌脱敏兜底。
+- **移除不可靠的 Cloudflare 临时隧道并补齐 MIT 开源协议**：统一聚焦 Tailscale Funnel 与 Cloudflare 命名隧道。
+  - 旧配置中曾保存的 `cloudflare_quick` 会自动平滑回退至 Tailscale Funnel；新增根目录 [LICENSE](LICENSE)（MIT License）并同步至包元数据、README 与发布包。
 
 ### 问题修复
-- **修复后台孙进程继承管道导致任务卡在 `running` 的问题**：命令主进程退出后、等待 `stdout`/`stderr` 读取线程结束前立即通过 Windows `JobObject` 清理残留子进程树，避免被继承的管道写端未关闭导致读取线程永久阻塞。
+- **修复后台孙进程继承管道导致命令任务卡在 `running` 的问题**：主进程退出后立即通过 Windows `JobObject` 回收残留子进程树，避免管道写端未关闭阻塞读取线程。
 
 ## [v0.2.0] - 2026-11-25
 
 ### 新增功能
-- **受控本机命令执行（默认关闭）**：在「文件权限 → Muse 文件工具」新增总开关与风险说明确认窗；开启后支持 Muse 通过 `/agent/v1/exec`、`/agent/v1/exec/{job_id}` 与 `/agent/v1/exec/{job_id}/cancel` 在已授权项目子目录内运行开发工具（`direct` 模式）及受控 `powershell` / `cmd`（禁止直接对盘符根目录执行）。
-- **每工作区独立 Windows 写受限沙箱**：基于 `CreateRestrictedToken(WRITE_RESTRICTED)` 与按工作区规范路径 SHA-256 派生的独立 SID，仅允许写入当前项目子目录与单任务隔离临时目录，彻底隔离不同项目与父子目录之间的写权限；配合 Windows `JobObject` 施加内存、进程数与超时限制，失败即拒、绝不静默降级无沙箱。
-- **三档风险分流与自动置顶审批弹窗**：
-  - 常见只读与项目构建/测试命令自动放行，快速命令短等待内直接返回 HTTP 200；纯只读直调命令跳过工作区写 ACL 毫秒级返回。
-  - 首次在项目内使用 Shell、安装/变更依赖或 `git push` 时，自动从托盘唤醒并临时置顶本机审批窗（120 秒未确认自动拒绝），支持「仅允许这一次」或按项目 4 小时会话免打扰（可在「文件权限 → 收回会话授权」一键撤销）。
-  - 触碰敏感目录、命令含跨目录路径（`..`）、强制推送、递归/强制删除、系统管理工具、混淆脚本或请求 `unsandboxed` 时，强制单次确认且隐藏会话免打扰。
-- **设备命名与改名回执**：支持在「连接」页为多台电脑设置独立设备名称，并自动生成改名说明与 Muse 回执确认流程。
-- **日志筛选与关于页更新日志入口**：日志页新增「命令执行」筛选；「关于」页在「前往 GitHub」左侧新增「更新日志」按钮，直达仓库最新更新日志。
+- **受控本机命令执行（Windows，默认关闭）**：开启后允许 Muse 在已授权项目子目录内运行开发工具与受控 Shell，全程受写受限沙箱与本机审批保护。
+  - 在「文件权限 → Muse 文件工具」新增总开关与风险确认窗，提供 `/agent/v1/exec`、状态查询与取消接口（禁止直接对盘符根目录执行）。
+  - **每工作区独立 Windows 写受限沙箱**：基于 `CreateRestrictedToken(WRITE_RESTRICTED)` 与按工作区规范路径 SHA-256 派生的独立 SID，仅允许写入目标项目子目录与单任务临时目录，配合 `JobObject` 施加内存、进程数与超时限制，失败即拒不降级。
+  - **三档风险分流与自动置顶审批窗**：常见只读及构建/测试命令自动放行；首次在项目内使用 Shell、变更依赖或 `git push` 时自动唤醒置顶审批窗（120 秒超时自动拒绝，支持单次允许或按项目 4 小时会话免打扰）；触碰敏感目录、跨目录（`..`）、强推、强制删除、系统管理工具、混淆脚本或 `unsandboxed` 时强制单次确认。
+- **设备命名与改名回执**（[#1](https://github.com/Aenvo/MuseLink/pull/1)）：支持多台电脑设置独立设备名称，自动生成改名说明与 Muse 回执确认流程。
+- **日志筛选与关于页更新日志入口**：日志页新增「命令执行」筛选，「关于」页新增「更新日志」直达入口。
 
 ### 安全与稳定性加固
-- **句柄级文件安全校验**：所有 Windows 文件读取与原子写入均经打开的操作系统句柄复核真实路径与属性，支持 Windows 短路径别名并防范符号链接/联接点逃逸与校验后路径替换（TOCTOU）。
-- **默认敏感路径分级保护**：默认屏蔽凭证目录（`~/.muse-bridge`、`~/.ssh`、`~/.aws`、`~/.gnupg`），并对系统目录、启动项、Shell Profile、`.gitconfig` 及程序自身目录启用默认写保护。
-- **托管子进程树自动回收**：通过 Windows `JobObject` 托管 `Everything.exe`、`cloudflared` 与命令子进程，退出或关闭开关时自动强杀整棵进程树，杜绝孤儿进程残留。
-- **令牌脱敏与权限保留**：审计与运行日志自动脱敏 `mfa_` 专用令牌；「文件」日志默认包含 `/agent/v1/*` 请求；切换文件夹/磁盘授权模式时准确保留已有权限边界；修复 base64 写入 10 MiB 大小限制校验；收紧应用 CSP；升级 `url` 依赖修复 `RUSTSEC-2026-0592`。
-- **关闭命令执行时返回明确错误码**：未开启命令执行时统一返回 HTTP 403 与 `{"error": "exec_disabled", "message": "command execution is disabled"}`。
+- **句柄级文件校验与敏感路径分级保护**（[#2](https://github.com/Aenvo/MuseLink/pull/2)）：读取与原子写入全程经打开的 OS 句柄核对真实路径，防符号链接/联接点逃逸与 TOCTOU 替换，并默认保护凭证与系统关键路径。
+  - 默认屏蔽 `~/.muse-bridge`、`~/.ssh`、`~/.aws`、`~/.gnupg` 凭证目录，并对系统目录、启动项、Shell Profile、`.gitconfig` 及程序自身目录启用写保护。
+  - 通过 Windows `JobObject` 托管 `Everything.exe`、`cloudflared` 与命令子进程，退出或关闭时回收整棵进程树。
+  - 审计与运行日志自动脱敏 `mfa_` 令牌；切换文件夹/磁盘授权时保留已有边界；修复 base64 写入 10 MiB 校验、收紧 CSP、升级 `url` 修复 `RUSTSEC-2026-0592`；未开启命令执行时统一返回 HTTP 403 `exec_disabled`。
 
 ### 工程与测试
-- 新增 Windows GitHub Actions 构建与测试工作流（含格式化门禁、前端构建、Rust 测试、符号链接/联接点逃逸与写受限沙箱内核测试）。
+- **新增 Windows CI 自动化测试工作流**：覆盖格式化门禁、前端构建、Rust 单元测试、符号链接/联接点逃逸与 Windows 内核沙箱测试。
 
 ## [v0.1.0] - 2026-11-24
 
 ### 首个版本发布
-- **首次配置引导与文件授权**：支持选择指定文件夹或本机固定磁盘授权，后台建立 Everything 文件名索引并支持按需重建索引。
-- **Muse 专用凭证与文件接口**：提供独立于旧版 File Bridge 的 `/agent/v1` 接口与专用 `agent-token`（支持生成、复制、定位、轮换与撤销），支持搜索、列目录、读取、写入与建目录。
-- **公网隧道与托盘管理**：默认支持 Tailscale Funnel，可选 Cloudflare 临时隧道与命名隧道；支持系统托盘启停连接、访问统计与日志查看、简体中文 / English 双语界面切换。
-- **Windows 分发形态**：提供免安装便携版 ZIP、NSIS 安装程序及 `SHA256SUMS.txt` 校验文件。
+- **首次配置引导与文件授权**：支持指定文件夹或本机固定磁盘授权，后台建立 Everything 文件名索引并支持按需重建。
+- **Muse 专用令牌与文件接口**：提供独立 `/agent/v1` 接口与 `agent-token`（生成、复制、定位、轮换、撤销），支持搜索、列目录、读取、写入与建目录。
+- **公网隧道、托盘管理与 Windows 分发**：默认支持 Tailscale Funnel（可选 Cloudflare 隧道），提供系统托盘控制、日志统计、中英双语界面及便携版 ZIP / NSIS 安装包。
