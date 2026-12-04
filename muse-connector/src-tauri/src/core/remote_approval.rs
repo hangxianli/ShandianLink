@@ -48,7 +48,7 @@ pub enum RemoteApprovalMode {
     /// A 机审批页在线（SSE 活跃）时 B 机不抢焦点置顶；无远程端在线时自动回退 B 机置顶弹窗。
     #[default]
     RemotePreferred,
-    /// 仅远程提醒，B 机永不主动抢焦点置顶（仍可在 B 机主窗口内手动查看/审批）。
+    /// 仅远程审批，B 机永不主动抢焦点置顶，且禁止在本机桌面端放行（本机仅可查看或拒绝）。
     RemoteOnly,
     /// 双端同时提醒（B 机置顶弹窗 + A 机实时推送，谁先确认算谁）。
     Both,
@@ -151,7 +151,7 @@ pub(crate) struct AuthenticatedRemoteDevice {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PairError {
     Disabled,
-    Locked,
+    Locked(u64),
     InvalidCode,
     DeviceLimit,
     SaveFailed,
@@ -346,6 +346,11 @@ impl RemoteApprovalRuntime {
             RemoteApprovalMode::RemoteOnly => false,
             RemoteApprovalMode::RemotePreferred => !self.has_active_client(),
         }
+    }
+
+    /// 是否处于「仅远程审批」激活状态；激活时本机桌面端禁止放行（仅允许拒绝）。
+    pub(crate) fn is_remote_only_active(&self) -> bool {
+        self.is_enabled() && self.mode() == RemoteApprovalMode::RemoteOnly
     }
 
     #[cfg(test)]
@@ -610,8 +615,11 @@ impl RemoteApprovalRuntime {
         let now = Instant::now();
         {
             let mut limits = self.limits.lock().unwrap();
-            if limits.pairing_locked_until.is_some_and(|until| until > now) {
-                return Err(PairError::Locked);
+            if let Some(until) = limits.pairing_locked_until
+                && until > now
+            {
+                let remaining = until.saturating_duration_since(now).as_secs().max(1);
+                return Err(PairError::Locked(remaining));
             }
             if limits
                 .pairing_locked_until
@@ -712,7 +720,7 @@ impl RemoteApprovalRuntime {
             // 连续失败立即销毁当前配对码，要求在 B 机重新生成
             *self.pending_pairing.lock().unwrap() = None;
             self.emit_change();
-            PairError::Locked
+            PairError::Locked(PAIRING_LOCKOUT.as_secs())
         } else {
             PairError::InvalidCode
         }
@@ -1135,7 +1143,7 @@ mod tests {
         assert_eq!(
             rt.redeem_pairing_code("WRONG-CODE-0000", None, None, |_| {})
                 .unwrap_err(),
-            PairError::Locked
+            PairError::Locked(PAIRING_LOCKOUT.as_secs())
         );
         assert!(rt.snapshot().pending_pairing.is_none());
 
