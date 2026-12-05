@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="README.md">简体中文</a> · <a href="README.en.md">English</a> · <a href="README.ja.md">日本語</a> · <strong>한국어</strong> ·
-  <a href="https://shandianyuncloud.top/download/shandianlink/">최신 버전 다운로드</a> ·
+  <a href="https://shandianyuncloud.cyou/download/shandianlink/">최신 버전 다운로드</a> ·
   <a href="#빠른-시작">빠른 시작</a> · <a href="#소스에서-빌드">소스에서 빌드</a> ·
   <a href="CHANGELOG.ko.md">변경 로그</a>
 </p>
@@ -100,7 +100,7 @@
 
 ## 다운로드 및 설치
 
-[다운로드 페이지](https://shandianyuncloud.top/download/shandianlink/)에서 Windows x64 또는 macOS Universal(Apple Silicon 및 Intel) 빌드를 선택해 다운로드하세요(Windows 빌드는 WebView2가 필요합니다).
+[다운로드 페이지](https://shandianyuncloud.cyou/download/shandianlink/)에서 Windows x64 또는 macOS Universal(Apple Silicon 및 Intel) 빌드를 선택해 다운로드하세요(Windows 빌드는 WebView2가 필요합니다).
 
 | 배포 형식 | 다운로드 및 실행 |
 | --- | --- |

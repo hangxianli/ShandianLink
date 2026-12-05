@@ -23,8 +23,9 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_updater::{Error as UpdaterError, Update, UpdaterExt};
 
-pub const RELEASES_PAGE_URL: &str = "https://shandianyuncloud.top/download/shandianlink/";
-const DEFAULT_MANIFEST_URL: &str = "https://shandianyuncloud.top/download/shandianlink/latest.json";
+pub const RELEASES_PAGE_URL: &str = "https://shandianyuncloud.cyou/download/shandianlink/";
+const DEFAULT_MANIFEST_URL: &str =
+    "https://shandianyuncloud.cyou/download/shandianlink/latest.json";
 const CHANGELOG_RAW_ZH_URL: &str =
     "https://raw.githubusercontent.com/hangxianli/ShandianLink/main/CHANGELOG.md";
 const CHANGELOG_RAW_EN_URL: &str =

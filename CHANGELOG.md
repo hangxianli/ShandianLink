@@ -8,6 +8,13 @@
 
 ## [Unreleased]
 
+## [v0.5.2] - 2026-12-06
+
+### 问题修复与体验优化
+- **自动更新地址迁移至新域名 shandianyuncloud.cyou**（[#5](https://github.com/hangxianli/ShandianLink/pull/5)）：旧域名 shandianyuncloud.top 已停用，自动更新清单、发布页链接与 Tauri 更新端点全部改用新域名，更新检查与下载恢复正常。
+  - `updater.rs`（`RELEASES_PAGE_URL`、`DEFAULT_MANIFEST_URL`）、`tauri.conf.json` 更新端点、`use-updater.ts`（`RELEASES_URL`）及四语 README 下载链接同步改为 `https://shandianyuncloud.cyou/download/shandianlink/`；签名密钥与更新校验流程不变。
+  - 注意：已安装的 v0.5.1 及更早版本仍指向已停用的旧域名，无法自动升级到本版，需手动下载安装一次；此后更新恢复自动。
+
 ## [v0.5.1] - 2026-12-04
 
 ### 安全加固
