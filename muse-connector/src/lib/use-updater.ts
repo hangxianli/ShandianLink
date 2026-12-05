@@ -13,7 +13,7 @@ import {
   type UpdaterVisualPhase,
 } from "@/lib/updater-schedule";
 
-export const RELEASES_URL = "https://shandianyuncloud.top/download/shandianlink/";
+export const RELEASES_URL = "https://shandianyuncloud.cyou/download/shandianlink/";
 
 export interface UpdateCheckResult {
   configured: boolean;

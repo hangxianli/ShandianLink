@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="README.md">简体中文</a> · <a href="README.en.md">English</a> · <a href="README.ja.md">日本語</a> · <a href="README.ko.md">한국어</a> ·
-  <a href="https://shandianyuncloud.top/download/shandianlink/">Download latest</a> ·
+  <a href="https://shandianyuncloud.cyou/download/shandianlink/">Download latest</a> ·
   <a href="#quick-start">Quick start</a> · <a href="#build-from-source">Build from source</a> ·
   <a href="CHANGELOG.en.md">Changelog</a>
 </p>
@@ -100,7 +100,7 @@ All screenshots above are captured from ShandianLink `v0.5.0` using synthetic de
 
 ## Download and install
 
-Choose a Windows x64 or macOS Universal (Apple Silicon & Intel) build from the [download page](https://shandianyuncloud.top/download/shandianlink/) (Windows builds require WebView2).
+Choose a Windows x64 or macOS Universal (Apple Silicon & Intel) build from the [download page](https://shandianyuncloud.cyou/download/shandianlink/) (Windows builds require WebView2).
 
 | Build | Download and launch |
 | --- | --- |

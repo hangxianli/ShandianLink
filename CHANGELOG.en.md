@@ -8,6 +8,13 @@ This changelog tracks feature updates, security hardening, and bug fixes for Sha
 
 ## [Unreleased]
 
+## [v0.5.2] - 2026-12-06
+
+### Fixed & Improved
+- **Auto-update endpoints moved to the new domain shandianyuncloud.cyou** ([#5](https://github.com/hangxianli/ShandianLink/pull/5)): the old domain shandianyuncloud.top is retired, so the update manifest, releases page link, and Tauri updater endpoint now use the new domain; update checks and downloads work again.
+  - `updater.rs` (`RELEASES_PAGE_URL`, `DEFAULT_MANIFEST_URL`), the `tauri.conf.json` updater endpoint, `use-updater.ts` (`RELEASES_URL`), and the download links in all four READMEs now point to `https://shandianyuncloud.cyou/download/shandianlink/`; the signing key and update verification flow are unchanged.
+  - Note: installed v0.5.1 and earlier still point at the retired domain and cannot auto-update to this release — install it manually once; automatic updates resume afterwards.
+
 ## [v0.5.1] - 2026-12-04
 
 ### Security
