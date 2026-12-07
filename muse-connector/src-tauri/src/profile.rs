@@ -37,6 +37,13 @@ pub fn default_tailscale_https_port() -> u16 {
     443
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct SavedCloudflareSettings {
+    pub tunnel_id: String,
+    pub hostname: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ProviderSettings {
@@ -309,6 +316,8 @@ pub struct DesktopState {
     pub schema_version: u32,
     pub desired_enabled: bool,
     pub provider: ProviderSettings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_cloudflare: Option<SavedCloudflareSettings>,
     pub start_minimized: bool,
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
@@ -332,6 +341,7 @@ impl Default for DesktopState {
             schema_version: 1,
             desired_enabled: false,
             provider: ProviderSettings::default(),
+            saved_cloudflare: None,
             start_minimized: false,
             close_to_tray: true,
             update_notifications_enabled: true,
@@ -377,18 +387,11 @@ impl RuntimeProfile {
             return Err("未知运行 profile".into());
         }
         let home = if development {
-            std::env::var_os("MUSE_CONNECTOR_DEV_HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    dirs::data_local_dir()
-                        .unwrap_or_else(std::env::temp_dir)
-                        .join("MuseConnector")
-                        .join(if onboarding_qa {
-                            "onboarding-qa"
-                        } else {
-                            "development"
-                        })
-                })
+            development_home_from(
+                std::env::var_os("MUSE_CONNECTOR_DEV_HOME").map(PathBuf::from),
+                dirs::data_local_dir(),
+                onboarding_qa,
+            )
         } else {
             crate::core::config::bridge_home()
         };
@@ -546,6 +549,7 @@ impl RuntimeProfile {
             std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
             let cfg = BridgeConfig {
                 port: 18795,
+                exec_concurrency_limit: crate::core::config::DEFAULT_EXEC_CONCURRENCY_LIMIT,
                 read_only: true,
                 roots: [("development".into(), root)].into(),
             };
@@ -559,6 +563,26 @@ impl RuntimeProfile {
         Ok(())
     }
 }
+fn development_home_from(
+    dev_home_env: Option<PathBuf>,
+    local_data_dir: Option<PathBuf>,
+    onboarding_qa: bool,
+) -> PathBuf {
+    dev_home_env
+        .map(crate::core::config::canonicalize_parent_dir)
+        .unwrap_or_else(|| {
+            crate::core::config::canonical_host_dir(
+                local_data_dir.unwrap_or_else(std::env::temp_dir),
+            )
+            .join("MuseConnector")
+            .join(if onboarding_qa {
+                "onboarding-qa"
+            } else {
+                "development"
+            })
+        })
+}
+
 fn same_location(a: &Path, b: &Path) -> bool {
     let normalize = |p: &Path| {
         crate::core::path_guard::canonical_non_strict(p)

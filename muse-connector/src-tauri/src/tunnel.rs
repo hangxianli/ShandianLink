@@ -35,6 +35,12 @@ pub struct TunnelStatus {
     pub agent_probe_at: Option<String>,
     pub public_verified: Option<bool>,
     pub agent_public_verified: Option<bool>,
+    /// The port the running mapping actually serves, when a start
+    /// relocated away from the configured port. None when no
+    /// relocation happened (the configured port is the bound port).
+    pub effective_https_port: Option<u16>,
+    /// The user-configured port a relocation moved away from.
+    pub relocated_from: Option<u16>,
 }
 impl Default for TunnelStatus {
     fn default() -> Self {
@@ -52,6 +58,8 @@ impl Default for TunnelStatus {
             agent_probe_at: None,
             public_verified: None,
             agent_public_verified: None,
+            effective_https_port: None,
+            relocated_from: None,
         }
     }
 }
@@ -62,6 +70,17 @@ pub struct TunnelObservation {
     pub online: bool,
     pub url: Option<String>,
     pub note: String,
+    /// Set only when start() relocated the HTTPS port: the port the
+    /// running mapping actually serves. Runtime-only: it is published
+    /// through the status channel and never persisted into the provider
+    /// settings or desktop.json.
+    pub effective_https_port: Option<u16>,
+    /// The user-configured port a relocation moved away from, when the
+    /// running mapping sits on a different (effective) port. The
+    /// frontend renders one localized banner from these fields.
+    pub relocated_from: Option<u16>,
+    #[serde(skip_serializing)]
+    pub(crate) exit_detail: Option<String>,
 }
 
 impl TunnelObservation {
@@ -72,6 +91,9 @@ impl TunnelObservation {
             online: owned,
             url: None,
             note: "开发模拟连接，不创建公网入口".into(),
+            effective_https_port: None,
+            relocated_from: None,
+            exit_detail: None,
         }
     }
 }
@@ -119,6 +141,9 @@ pub fn discover_executable(name: &str) -> Option<PathBuf> {
     }
     if let Some(program) = std::env::var_os("ProgramFiles") {
         let program = PathBuf::from(program);
+        if name == "tailscale.exe" {
+            candidates.push(program.join("Tailscale").join(name));
+        }
         candidates.push(program.join("cloudflared").join(name));
         candidates.push(program.join("WinGet/Links").join(name));
         if name == "cloudflared.exe" {
@@ -139,6 +164,11 @@ pub fn discover_executable(name: &str) -> Option<PathBuf> {
                 }
             }
         }
+    }
+    if name == "tailscale.exe"
+        && let Some(program_x86) = std::env::var_os("ProgramFiles(x86)")
+    {
+        candidates.push(PathBuf::from(program_x86).join("Tailscale").join(name));
     }
     if cfg!(unix) {
         if let Some(home) = dirs::home_dir() {
@@ -316,6 +346,43 @@ pub struct CloudflareDiagnostic {
 struct CloudflareOutput {
     port: u16,
     diagnostic: Option<CloudflareDiagnostic>,
+    last_error_line: Option<String>,
+    last_line: Option<String>,
+}
+
+fn sanitize_cloudflare_line(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|ch| !ch.is_control() || *ch == ' ' || *ch == '\t')
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let (sanitized, _) = crate::core::audit::sanitize_diagnostic_text(&collapsed, true, 200);
+    let trimmed = sanitized.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn is_cloudflare_error_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    [
+        "err",
+        "fail",
+        "fatal",
+        "panic",
+        "unable",
+        "refused",
+        "denied",
+        "invalid",
+        "timeout",
+        "unauthorized",
+        "forbidden",
+        "not found",
+        "no such",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
 }
 
 impl CloudflareOutput {
@@ -327,6 +394,12 @@ impl CloudflareOutput {
         {
             self.port = port;
             return;
+        }
+        if let Some(clean) = sanitize_cloudflare_line(&line) {
+            if is_cloudflare_error_line(&line) {
+                self.last_error_line = Some(clean.clone());
+            }
+            self.last_line = Some(clean);
         }
         let message = if line.contains("Unable to reach the origin service") {
             "Cloudflare 无法连接本地服务"
@@ -344,9 +417,28 @@ impl CloudflareOutput {
             time: crate::core::audit::now_iso(),
         });
     }
+
+    fn summarize_exit(&self, status: Option<std::process::ExitStatus>) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(status) = status {
+            if let Some(code) = status.code() {
+                parts.push(format!("exit={code}"));
+            } else {
+                parts.push("exit=signal".into());
+            }
+        }
+        if let Some(detail) = self
+            .last_error_line
+            .as_deref()
+            .or(self.last_line.as_deref())
+        {
+            parts.push(format!("detail=\"{detail}\""));
+        }
+        (!parts.is_empty()).then(|| parts.join(", "))
+    }
 }
 
-// Keep one timestamped category per child. Raw lines may contain private URLs or tokens.
+// Keep one timestamped category and a sanitized error tail per child. Raw lines may contain private URLs or tokens.
 async fn read_cloudflare_output(
     mut pipe: impl tokio::io::AsyncRead + Unpin,
     output: Arc<Mutex<CloudflareOutput>>,
@@ -360,7 +452,10 @@ async fn read_cloudflare_output(
         }
         for &byte in &buf[..n] {
             if byte == b'\n' {
-                output.lock().unwrap().observe_line(&line);
+                output
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .observe_line(&line);
                 line.clear();
             } else if line.len() < 2048 {
                 line.push(byte);
@@ -368,7 +463,56 @@ async fn read_cloudflare_output(
         }
     }
     if !line.is_empty() {
-        output.lock().unwrap().observe_line(&line);
+        output
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .observe_line(&line);
+    }
+}
+
+fn find_http_header_end(bytes: &[u8]) -> Option<usize> {
+    bytes
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|pos| pos + 4)
+}
+
+fn parse_http_content_length(header_text: &str) -> Option<usize> {
+    header_text.lines().skip(1).find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("content-length")
+            .then(|| value.trim().parse::<usize>().ok())
+            .flatten()
+    })
+}
+
+fn is_http_chunked(header_text: &str) -> bool {
+    header_text.lines().skip(1).any(|line| {
+        let Some((name, value)) = line.split_once(':') else {
+            return false;
+        };
+        name.trim().eq_ignore_ascii_case("transfer-encoding")
+            && value.to_ascii_lowercase().contains("chunked")
+    })
+}
+
+fn decode_http_chunked(mut raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let line_end = raw.windows(2).position(|w| w == b"\r\n")?;
+        let size_str = std::str::from_utf8(&raw[..line_end]).ok()?;
+        let size_hex = size_str.split(';').next()?.trim();
+        let size = usize::from_str_radix(size_hex, 16).ok()?;
+        raw = &raw[line_end + 2..];
+        if size == 0 {
+            return Some(out);
+        }
+        if raw.len() < size + 2 || &raw[size..size + 2] != b"\r\n" {
+            return None;
+        }
+        out.extend_from_slice(&raw[..size]);
+        raw = &raw[size + 2..];
     }
 }
 
@@ -377,21 +521,67 @@ async fn edge_ready(port: u16) -> bool {
     if port == 0 {
         return false;
     }
-    tokio::time::timeout(Duration::from_millis(750), async {
+    const MAX_READY_BYTES: usize = 8192;
+    tokio::time::timeout(Duration::from_millis(1500), async {
         let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
             .ok()?;
-        tcp.write_all(b"GET /ready HTTP/1.0\r\nHost: localhost\r\n\r\n")
-            .await
-            .ok()?;
-        let mut bytes = Vec::new();
-        tcp.take(4096).read_to_end(&mut bytes).await.ok()?;
-        let (head, body) = std::str::from_utf8(&bytes).ok()?.split_once("\r\n\r\n")?;
-        let reply: Value = serde_json::from_str(body).ok()?;
-        Some(
-            head.lines().next()?.split_whitespace().nth(1) == Some("200")
-                && reply["readyConnections"].as_u64()? > 0,
-        )
+        let req =
+            format!("GET /ready HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+        tcp.write_all(req.as_bytes()).await.ok()?;
+        tcp.flush().await.ok()?;
+        let mut bytes = Vec::with_capacity(512);
+        let mut chunk = [0u8; 1024];
+        let mut header_end: Option<usize> = None;
+        let mut expected_total: Option<usize> = None;
+        let mut chunked = false;
+        while bytes.len() < MAX_READY_BYTES {
+            let to_read = (MAX_READY_BYTES - bytes.len()).min(chunk.len());
+            let n = tcp.read(&mut chunk[..to_read]).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..n]);
+            if header_end.is_none()
+                && let Some(end) = find_http_header_end(&bytes)
+            {
+                header_end = Some(end);
+                let header_text = String::from_utf8_lossy(&bytes[..end]);
+                chunked = is_http_chunked(&header_text);
+                if let Some(len) = parse_http_content_length(&header_text) {
+                    expected_total = end.checked_add(len);
+                }
+            }
+            if let Some(total) = expected_total
+                && bytes.len() >= total
+            {
+                break;
+            }
+            if chunked
+                && let Some(end) = header_end
+                && decode_http_chunked(&bytes[end..]).is_some()
+            {
+                break;
+            }
+        }
+        let end = header_end.or_else(|| find_http_header_end(&bytes))?;
+        let head = std::str::from_utf8(&bytes[..end]).ok()?;
+        if head.lines().next()?.split_whitespace().nth(1) != Some("200") {
+            return Some(false);
+        }
+        let raw_body = &bytes[end..];
+        let body: std::borrow::Cow<'_, [u8]> = if chunked {
+            std::borrow::Cow::Owned(decode_http_chunked(raw_body)?)
+        } else if let Some(len) = parse_http_content_length(head) {
+            if raw_body.len() < len {
+                return Some(false);
+            }
+            std::borrow::Cow::Borrowed(&raw_body[..len])
+        } else {
+            std::borrow::Cow::Borrowed(raw_body)
+        };
+        let reply: Value = serde_json::from_slice(&body).ok()?;
+        Some(reply["readyConnections"].as_u64()? > 0)
     })
     .await
     .ok()
@@ -415,6 +605,9 @@ pub struct TunnelManager {
     usage: TunnelUse,
     port: u16,
     current: ProviderSettings,
+    /// Last relocation (the configured port a start moved away from),
+    /// kept until the tunnel stops, so observe() can state it.
+    relocated_from: Option<u16>,
 }
 impl TunnelManager {
     pub fn new(profile: RuntimeProfile) -> Self {
@@ -431,6 +624,7 @@ impl TunnelManager {
             usage: TunnelUse::Idle,
             port: 0,
             current: ProviderSettings::default(),
+            relocated_from: None,
         }
     }
     fn owner_path(&self) -> PathBuf {
@@ -491,25 +685,55 @@ impl TunnelManager {
         &mut self,
         settings: &ProviderSettings,
         port: u16,
+        pin_https_port: bool,
     ) -> Result<TunnelObservation, String> {
         if self.profile.is_development() {
+            self.relocated_from = None;
             self.current = settings.clone();
             self.port = port;
             self.usage = TunnelUse::ManagedChild;
             return self.observe().await;
         }
         self.configuration_conflict = false;
+        self.relocated_from = None;
         validate_provider(settings).inspect_err(|_| self.configuration_conflict = true)?;
         let mut created_here = false;
+        let mut relocated_port: Option<u16> = None;
         match settings.kind {
             ProviderKind::Tailscale | ProviderKind::TailscaleServe => {
-                let https_port = settings.effective_https_port();
+                let configured_port = settings.effective_https_port();
                 let funnel = settings.kind == ProviderKind::Tailscale;
                 let mode = if funnel { "funnel" } else { "serve" };
                 let cfg = self.mapping_status(mode).await?;
+                // A configured port already mapped by something else is
+                // not a dead end: relocate to the next usable candidate
+                // and serve there. The winner is published through the
+                // observation. A pinned start (a locally confirmed
+                // switch) takes no relocation: the confirmed port is
+                // used as-is, and a foreign mapping on it surfaces as
+                // a conflict error from matching_mapping below.
+                let mut effective_settings = settings.clone();
+                let https_port = if pin_https_port {
+                    configured_port
+                } else {
+                    match relocate_https_port(&cfg, port, configured_port, funnel) {
+                        Ok(chosen) => {
+                            if chosen != configured_port {
+                                self.relocated_from = Some(configured_port);
+                                relocated_port = Some(chosen);
+                                effective_settings.https_port = chosen;
+                            }
+                            chosen
+                        }
+                        Err(error) => {
+                            self.configuration_conflict = true;
+                            return Err(error);
+                        }
+                    }
+                };
                 let existing = matching_mapping(&cfg, port, https_port, funnel)
                     .inspect_err(|_| self.configuration_conflict = true)?;
-                self.current = settings.clone();
+                self.current = effective_settings.clone();
                 self.port = port;
                 if let Some(mapping) = existing {
                     if self.usage != TunnelUse::Created(mapping) {
@@ -523,7 +747,7 @@ impl TunnelManager {
                         .await
                         .inspect_err(|_| self.configuration_conflict = true)?;
                     self.usage = TunnelUse::Idle;
-                    self.remember(settings, port, None)?;
+                    self.remember(&effective_settings, port, None)?;
                     let flag = format!("--https={https_port}");
                     self.tailscale_cli(&[mode, "--bg", &flag, &port.to_string()])
                         .await?;
@@ -532,7 +756,7 @@ impl TunnelManager {
                         .ok_or("无法确认新建隧道映射，已保留现场配置")?;
                     created_here = true;
                     self.usage = TunnelUse::Created(mapping.clone());
-                    if let Err(error) = self.remember(settings, port, Some(mapping)) {
+                    if let Err(error) = self.remember(&effective_settings, port, Some(mapping)) {
                         self.stop().await?;
                         return Err(error);
                     }
@@ -547,7 +771,12 @@ impl TunnelManager {
                 self.wait_cloudflare_ready(Duration::from_secs(3)).await;
             }
         }
-        let observed = self.observe().await;
+        let mut observed = self.observe().await;
+        if let (Ok(observation), Some(chosen)) = (&mut observed, relocated_port)
+            && observation.configured
+        {
+            observation.effective_https_port = Some(chosen);
+        }
         if observed.is_err() && created_here {
             self.stop().await?;
         }
@@ -615,7 +844,11 @@ impl TunnelManager {
             if exited {
                 return;
             }
-            let port = self.cloudflare_output.lock().unwrap().port;
+            let port = self
+                .cloudflare_output
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .port;
             if port != 0 && edge_ready(port).await {
                 return;
             }
@@ -670,8 +903,31 @@ impl TunnelManager {
             TunnelUse::Idle | TunnelUse::ManagedChild => TunnelStopOutcome::Stopped,
         };
         self.usage = TunnelUse::Idle;
+        self.relocated_from = None;
         Ok(outcome)
     }
+    /// Apply the manager's active relocation metadata onto an observation
+    /// built elsewhere (e.g. the supervisor's standalone probe): the
+    /// structured fields only. The note is never rewritten here; the
+    /// frontend renders one localized banner from these fields.
+    pub(crate) fn apply_relocation_metadata(&self, observation: &mut TunnelObservation) {
+        let Some(from) = self.relocated_from else {
+            return;
+        };
+        let effective = self.current.effective_https_port();
+        if !observation.configured || effective == from {
+            return;
+        }
+        observation.relocated_from = Some(from);
+        observation.effective_https_port = Some(effective);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_relocation_for_test(&mut self, from: u16, effective_port: u16) {
+        self.relocated_from = Some(from);
+        self.current.https_port = effective_port;
+    }
+
     pub async fn observe(&mut self) -> Result<TunnelObservation, String> {
         if self.profile.is_development() {
             return Ok(TunnelObservation::simulated(self.usage != TunnelUse::Idle));
@@ -682,29 +938,39 @@ impl TunnelManager {
             let cfg = self
                 .mapping_status(if funnel { "funnel" } else { "serve" })
                 .await?;
-            return Ok(evaluate_tailscale_status(
+            let mut observation = evaluate_tailscale_status(
                 &cfg,
                 true,
                 self.port,
                 self.current.effective_https_port(),
                 funnel,
-            ));
+            );
+            self.apply_relocation_metadata(&mut observation);
+            return Ok(observation);
         }
         let https_port = self.current.effective_https_port();
-        match self.current.kind {
+        let mut result = match self.current.kind {
             ProviderKind::Tailscale => observe_tailscale(self.port, https_port).await,
             ProviderKind::TailscaleServe => observe_tailscale_serve(self.port, https_port).await,
             ProviderKind::CloudflareNamed => {
-                let running = match self.child.as_mut() {
-                    Some(child) => child
-                        .try_wait()
-                        .map_err(|_| "无法检查 cloudflared 进程")?
-                        .is_none(),
-                    None => false,
+                let (running, exit_status) = match self.child.as_mut() {
+                    Some(child) => {
+                        match child.try_wait().map_err(|_| "无法检查 cloudflared 进程")? {
+                            None => (true, None),
+                            Some(status) => (false, Some(status)),
+                        }
+                    }
+                    None => (false, None),
                 };
-                let (port, diagnostic) = {
-                    let output = self.cloudflare_output.lock().unwrap();
-                    (output.port, output.diagnostic.clone())
+                let (port, diagnostic, exit_detail) = {
+                    let output = self
+                        .cloudflare_output
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let detail = (!running)
+                        .then(|| output.summarize_exit(exit_status))
+                        .flatten();
+                    (output.port, output.diagnostic.clone(), detail)
                 };
                 if let Some(diagnostic) = diagnostic {
                     self.last_cloudflare_diagnostic = Some(diagnostic);
@@ -712,7 +978,10 @@ impl TunnelManager {
                 let ready = running && edge_ready(port).await;
                 if ready {
                     self.last_cloudflare_diagnostic = None;
-                    self.cloudflare_output.lock().unwrap().diagnostic = None;
+                    self.cloudflare_output
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .diagnostic = None;
                 }
                 let url = Some(format!("https://{}", self.current.hostname));
                 Ok(TunnelObservation {
@@ -727,9 +996,16 @@ impl TunnelManager {
                     } else {
                         "隧道进程已退出".into()
                     },
+                    effective_https_port: None,
+                    relocated_from: None,
+                    exit_detail,
                 })
             }
+        };
+        if let Ok(observation) = &mut result {
+            self.apply_relocation_metadata(observation);
         }
+        result
     }
     pub fn adopt_pending_owner(&mut self, settings: &ProviderSettings, port: u16) {
         self.port = port;
@@ -762,21 +1038,139 @@ impl TunnelManager {
     }
 }
 
+/// When the configured HTTPS port cannot be used, pick the next usable
+/// one instead of failing the start. A candidate is usable when
+/// matching_mapping accepts it: Ok(None) means free, Ok(Some) means the
+/// mapping already targets this app; Err means a foreign or conflicting
+/// structure owns the port, so the ladder advances. Funnel only accepts
+/// 443, 8443, and 10000 (the same set validate_provider encodes, a
+/// Tailscale platform constraint), so its ladder is exactly that set,
+/// configured port first. Serve accepts any port, so its ladder walks
+/// +1 from the configured port, ten candidates, skipping 443 (the
+/// funnel port in this same app: stepping onto it would invite exactly
+/// the conflict this relocation exists to avoid).
+fn relocate_https_port(
+    cfg: &Value,
+    local_port: u16,
+    configured: u16,
+    funnel: bool,
+) -> Result<u16, String> {
+    let candidates: Vec<u16> = if funnel {
+        let mut ordered: Vec<u16> = Vec::new();
+        if matches!(configured, 443 | 8443 | 10000) {
+            ordered.push(configured);
+        }
+        for port in [8443u16, 443, 10000] {
+            if !ordered.contains(&port) {
+                ordered.push(port);
+            }
+        }
+        ordered
+    } else {
+        (0..10u32)
+            .filter_map(|offset| {
+                let candidate = configured as u32 + offset;
+                if candidate > u16::MAX as u32 || (offset > 0 && candidate == 443) {
+                    None
+                } else {
+                    Some(candidate as u16)
+                }
+            })
+            .collect()
+    };
+    for candidate in candidates {
+        if matching_mapping(cfg, local_port, candidate, funnel).is_ok() {
+            return Ok(candidate);
+        }
+    }
+    if funnel {
+        Err("Funnel 合法端口 443、8443 与 10000 均被占用或结构冲突，无法自动重定位".into())
+    } else {
+        Err(format!(
+            "从 HTTPS 端口 {} 起连续 10 个候选端口均被占用或结构冲突，无法自动重定位",
+            configured
+        ))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TailscalePreflightState {
+    NotInstalled,
+    LoggedOut,
+    HttpsDisabled,
+    Ready,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TailscalePreflight {
+    pub state: TailscalePreflightState,
+    pub backend_state: Option<String>,
+    pub checked_at: String,
+}
+
+fn has_valid_cert_domain(node: &Value) -> bool {
+    node.get("CertDomains")
+        .and_then(Value::as_array)
+        .is_some_and(|domains| {
+            domains
+                .iter()
+                .any(|entry| entry.as_str().is_some_and(|d| !d.trim().is_empty()))
+        })
+}
+
+pub fn evaluate_tailscale_preflight(node: &Value) -> TailscalePreflight {
+    let backend_state = node
+        .get("BackendState")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let state = if backend_state.as_deref().is_some_and(|s| s != "Running") {
+        TailscalePreflightState::LoggedOut
+    } else if !has_valid_cert_domain(node) {
+        TailscalePreflightState::HttpsDisabled
+    } else {
+        TailscalePreflightState::Ready
+    };
+    TailscalePreflight {
+        state,
+        backend_state,
+        checked_at: crate::core::audit::now_iso(),
+    }
+}
+
+pub async fn probe_tailscale_preflight() -> TailscalePreflight {
+    let Some(exe) = discover_executable(&exe_file_name("tailscale")) else {
+        return TailscalePreflight {
+            state: TailscalePreflightState::NotInstalled,
+            backend_state: None,
+            checked_at: crate::core::audit::now_iso(),
+        };
+    };
+    let Ok(raw) = run_cli(&exe, &["status", "--json"]).await else {
+        return TailscalePreflight {
+            state: TailscalePreflightState::Unknown,
+            backend_state: None,
+            checked_at: crate::core::audit::now_iso(),
+        };
+    };
+    match serde_json::from_str::<Value>(&raw) {
+        Ok(node) => evaluate_tailscale_preflight(&node),
+        Err(_) => TailscalePreflight {
+            state: TailscalePreflightState::Unknown,
+            backend_state: None,
+            checked_at: crate::core::audit::now_iso(),
+        },
+    }
+}
+
 fn check_tailscale_https_ready(node: &Value) -> Result<(), String> {
     if let Some(state) = node.get("BackendState").and_then(Value::as_str)
         && state != "Running"
     {
         return Err("Tailscale 尚未登录或未运行，请先在 Tailscale 客户端完成登录后重试".into());
     }
-    let has_cert_domain = node
-        .get("CertDomains")
-        .and_then(Value::as_array)
-        .is_some_and(|domains| {
-            domains
-                .iter()
-                .any(|entry| entry.as_str().is_some_and(|d| !d.trim().is_empty()))
-        });
-    if !has_cert_domain {
+    if !has_valid_cert_domain(node) {
         return Err(
             "Tailnet 尚未启用 HTTPS Certificates，无法为 Serve/Funnel 签发证书；请先在 Tailscale 管理控制台 DNS 页面开启 HTTPS Certificates 后重试"
                 .into(),
@@ -912,6 +1306,9 @@ fn evaluate_tailscale_status(
             } else {
                 "隧道已配置；公网来源尚未验证".into()
             },
+            effective_https_port: None,
+            relocated_from: None,
+            exit_detail: None,
         }
     } else {
         let funnel_on = has_funnel_enabled_on_port(cfg, https_port);
@@ -935,6 +1332,9 @@ fn evaluate_tailscale_status(
             } else {
                 "Tailnet 内网转发已配置（不暴露公网）；尚未验证连接".into()
             },
+            effective_https_port: None,
+            relocated_from: None,
+            exit_detail: None,
         }
     }
 }
@@ -1139,6 +1539,278 @@ fn ensure_exclusive_mapping_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn foreign_funnel_cfg(ports: &[u16]) -> Value {
+        let mut web = serde_json::Map::new();
+        let mut tcp = serde_json::Map::new();
+        let mut allow = serde_json::Map::new();
+        for port in ports {
+            let host = format!("test:{port}");
+            web.insert(
+                host.clone(),
+                json!({"Handlers":{"/":{"Proxy":"http://127.0.0.1:9999"}}}),
+            );
+            tcp.insert(port.to_string(), json!({"HTTPS":true}));
+            allow.insert(host, json!(true));
+        }
+        json!({"Web":web,"TCP":tcp,"AllowFunnel":allow})
+    }
+    #[test]
+    fn relocation_keeps_free_or_own_port() {
+        let empty = json!({"Web":{},"TCP":{},"AllowFunnel":{}});
+        assert_eq!(
+            relocate_https_port(&empty, 18796, 8443, true).unwrap(),
+            8443
+        );
+        let own = json!({"Web":{"test:8443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:18796"}}}},
+            "TCP":{"8443":{"HTTPS":true}},"AllowFunnel":{"test:8443":true}});
+        assert_eq!(relocate_https_port(&own, 18796, 8443, true).unwrap(), 8443);
+    }
+    #[test]
+    fn relocation_advances_past_foreign_mapping() {
+        // The configured port is foreign-owned: the funnel ladder falls
+        // through the valid set in order (443 before 10000).
+        let cfg = foreign_funnel_cfg(&[8443]);
+        assert_eq!(relocate_https_port(&cfg, 18796, 8443, true).unwrap(), 443);
+        let cfg = foreign_funnel_cfg(&[443]);
+        assert_eq!(relocate_https_port(&cfg, 18796, 443, true).unwrap(), 8443);
+    }
+    #[test]
+    fn relocation_funnel_falls_through_the_valid_set_in_order() {
+        // Configured and the first remaining set member are both taken:
+        // the last set member wins.
+        let cfg = foreign_funnel_cfg(&[8443, 443]);
+        assert_eq!(relocate_https_port(&cfg, 18796, 8443, true).unwrap(), 10000);
+    }
+    #[test]
+    fn relocation_funnel_prefers_8443_after_configured_10000() {
+        // L1: 8443 is the first fallback after the configured port, so a
+        // configured 10000 that is taken falls to 8443, not 443.
+        let cfg = foreign_funnel_cfg(&[10000]);
+        assert_eq!(relocate_https_port(&cfg, 18796, 10000, true).unwrap(), 8443);
+    }
+    #[test]
+    fn relocation_includes_443_on_the_funnel_ladder() {
+        // 443 is a legal funnel port: free, it is kept like any other.
+        // The serve ladder skips it only while probing fallbacks: a
+        // configured 443 that is free is honored, not stepped over.
+        let empty = json!({"Web":{},"TCP":{},"AllowFunnel":{}});
+        assert_eq!(relocate_https_port(&empty, 18796, 443, true).unwrap(), 443);
+        assert_eq!(relocate_https_port(&empty, 18796, 443, false).unwrap(), 443);
+    }
+    #[test]
+    fn relocation_serve_ladder_never_lands_on_443() {
+        // Serve accepts any configured port: with 442 foreign-owned and
+        // 443 free, the ladder skips 443 and lands on 444.
+        let cfg = foreign_funnel_cfg(&[442]);
+        assert_eq!(relocate_https_port(&cfg, 18796, 442, false).unwrap(), 444);
+    }
+    #[tokio::test]
+    async fn pinned_start_honors_confirmed_port_when_free() {
+        // A pinned start (a locally confirmed switch) binds the
+        // confirmed port as-is: no relocation, no effective port.
+        let profile = RuntimeProfile {
+            kind: crate::profile::ProfileKind::Production,
+            onboarding_qa: false,
+            home: std::env::temp_dir().join(crate::core::token::generate()),
+        };
+        std::fs::create_dir(&profile.home).unwrap();
+        let manual = json!({"Web":{"test:8443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:18790"}}}},
+            "TCP":{"8443":{"HTTPS":true}},"AllowFunnel":{"test:8443":false}});
+        let cfg = Arc::new(Mutex::new(json!({})));
+        let writes = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (cfg_ref, writes_ref, manual_ref) = (cfg.clone(), writes.clone(), manual.clone());
+        let mut manager = TunnelManager::new(profile.clone());
+        manager.test_cli = Some(Box::new(move |args| {
+            if args == ["status", "--json"] {
+                return Ok(json!({
+                    "BackendState": "Running",
+                    "Self": { "Online": true },
+                    "CertDomains": ["test.ts.net"]
+                })
+                .to_string());
+            }
+            if args.get(1) == Some(&"status") {
+                return Ok(cfg_ref.lock().unwrap().to_string());
+            }
+            writes_ref.lock().unwrap().push(args.join(" "));
+            if !args.contains(&"off") {
+                *cfg_ref.lock().unwrap() = manual_ref.clone();
+            }
+            Ok(String::new())
+        }));
+        let settings = ProviderSettings {
+            kind: ProviderKind::TailscaleServe,
+            https_port: 8443,
+            ..Default::default()
+        };
+        let obs = manager.start(&settings, 18790, true).await.unwrap();
+        assert!(obs.configured);
+        assert_eq!(obs.effective_https_port, None);
+        assert_eq!(obs.relocated_from, None);
+        assert!(
+            writes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|w| w.contains("--https=8443"))
+        );
+        let _ = std::fs::remove_dir_all(&profile.home);
+    }
+
+    #[tokio::test]
+    async fn pinned_start_surfaces_conflict_instead_of_relocating() {
+        // The confirmed port is foreign-owned: a pinned start must fail
+        // with the conflict error and change nothing, never relocate.
+        let profile = RuntimeProfile {
+            kind: crate::profile::ProfileKind::Production,
+            onboarding_qa: false,
+            home: std::env::temp_dir().join(crate::core::token::generate()),
+        };
+        std::fs::create_dir(&profile.home).unwrap();
+        let cfg = Arc::new(Mutex::new(foreign_funnel_cfg(&[8443])));
+        let writes = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (cfg_ref, writes_ref) = (cfg.clone(), writes.clone());
+        let mut manager = TunnelManager::new(profile.clone());
+        manager.test_cli = Some(Box::new(move |args| {
+            if args == ["status", "--json"] {
+                return Ok(json!({
+                    "BackendState": "Running",
+                    "Self": { "Online": true },
+                    "CertDomains": ["test.ts.net"]
+                })
+                .to_string());
+            }
+            if args.get(1) == Some(&"status") {
+                return Ok(cfg_ref.lock().unwrap().to_string());
+            }
+            writes_ref.lock().unwrap().push(args.join(" "));
+            Ok(String::new())
+        }));
+        let settings = ProviderSettings {
+            kind: ProviderKind::TailscaleServe,
+            https_port: 8443,
+            ..Default::default()
+        };
+        let err = manager.start(&settings, 18790, true).await.unwrap_err();
+        assert!(err.contains("8443"), "unexpected error: {err}");
+        assert!(manager.configuration_conflict);
+        assert!(writes.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&profile.home);
+    }
+    #[test]
+    fn relocation_errors_when_ladder_exhausted() {
+        // Funnel: the whole valid set is foreign-owned.
+        let cfg = foreign_funnel_cfg(&[443, 8443, 10000]);
+        assert!(relocate_https_port(&cfg, 18796, 443, true).is_err());
+        // Serve: the whole +1 ladder is foreign-owned.
+        let all: Vec<u16> = (8443..=8452).collect();
+        let cfg = foreign_funnel_cfg(&all);
+        assert!(relocate_https_port(&cfg, 18796, 8443, false).is_err());
+    }
+    #[test]
+    fn relocation_metadata_sets_structured_fields_without_touching_note() {
+        // Aenvo R2 finding 2: the relocation notice must come from the
+        // structured fields (one localized banner in the frontend), never
+        // from a hardcoded sentence prepended to the observation note.
+        let mut manager = TunnelManager::new(RuntimeProfile {
+            kind: crate::profile::ProfileKind::Production,
+            onboarding_qa: false,
+            home: std::env::temp_dir().join("muselink-relocation-note-test"),
+        });
+        manager.current = ProviderSettings {
+            kind: ProviderKind::Tailscale,
+            https_port: 10000,
+            ..Default::default()
+        };
+        manager.relocated_from = Some(443);
+        let mut observation = TunnelObservation {
+            exit_detail: None,
+            cloudflare_diagnostic: None,
+            configured: true,
+            online: true,
+            url: Some("https://node.example.ts.net:10000".into()),
+            note: "隧道已配置；公网来源尚未验证".into(),
+            effective_https_port: None,
+            relocated_from: None,
+        };
+        manager.apply_relocation_metadata(&mut observation);
+        assert_eq!(observation.relocated_from, Some(443));
+        assert_eq!(observation.effective_https_port, Some(10000));
+        assert_eq!(observation.note, "隧道已配置；公网来源尚未验证");
+        // No relocation recorded -> fields and note untouched.
+        manager.relocated_from = None;
+        let before = observation.clone();
+        manager.apply_relocation_metadata(&mut observation);
+        assert_eq!(observation.relocated_from, before.relocated_from);
+        assert_eq!(
+            observation.effective_https_port,
+            before.effective_https_port
+        );
+        assert_eq!(observation.note, before.note);
+    }
+    #[tokio::test]
+    async fn start_clears_stale_relocation_metadata_when_configured_port_is_free() {
+        let profile = RuntimeProfile {
+            kind: crate::profile::ProfileKind::Production,
+            onboarding_qa: false,
+            home: std::env::temp_dir().join(crate::core::token::generate()),
+        };
+        std::fs::create_dir(&profile.home).unwrap();
+        let own_443 = json!({"Web":{"test:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:18790"}}}},
+            "TCP":{"443":{"HTTPS":true}},"AllowFunnel":{"test:443":true}});
+        let cfg = Arc::new(Mutex::new(own_443));
+        let cfg_ref = cfg.clone();
+        let mut manager = TunnelManager::new(profile.clone());
+        // Simulate stale relocation metadata left over from a prior failed/unstopped attempt.
+        manager.relocated_from = Some(443);
+        manager.current.https_port = 8443;
+        manager.test_cli = Some(Box::new(move |args| {
+            if args == ["status", "--json"] {
+                return Ok(json!({
+                    "BackendState": "Running",
+                    "Self": { "Online": true },
+                    "CertDomains": ["test.ts.net"]
+                })
+                .to_string());
+            }
+            if args.get(1) == Some(&"status") {
+                return Ok(cfg_ref.lock().unwrap().to_string());
+            }
+            Ok(String::new())
+        }));
+        let settings = ProviderSettings {
+            kind: ProviderKind::Tailscale,
+            https_port: 443,
+            ..Default::default()
+        };
+        let obs = manager.start(&settings, 18790, false).await.unwrap();
+        assert!(obs.configured);
+        assert_eq!(obs.effective_https_port, None);
+        assert_eq!(obs.relocated_from, None);
+        assert_eq!(manager.relocated_from, None);
+        let _ = std::fs::remove_dir_all(&profile.home);
+    }
+    #[test]
+    fn evaluate_tailscale_preflight_distinguishes_login_https_and_ready() {
+        let logged_out = evaluate_tailscale_preflight(&json!({
+            "BackendState": "NeedsLogin",
+            "CertDomains": []
+        }));
+        assert_eq!(logged_out.state, TailscalePreflightState::LoggedOut);
+        assert_eq!(logged_out.backend_state.as_deref(), Some("NeedsLogin"));
+
+        let no_https = evaluate_tailscale_preflight(&json!({
+            "BackendState": "Running",
+            "CertDomains": ["  ", ""]
+        }));
+        assert_eq!(no_https.state, TailscalePreflightState::HttpsDisabled);
+
+        let ready = evaluate_tailscale_preflight(&json!({
+            "BackendState": "Running",
+            "CertDomains": ["my-box.tail99.ts.net"]
+        }));
+        assert_eq!(ready.state, TailscalePreflightState::Ready);
+    }
     #[cfg(target_os = "macos")]
     #[test]
     fn tailscale_bundle_path_points_into_the_app() {
@@ -1214,7 +1886,7 @@ mod tests {
                 m
             };
             let mut m = manager();
-            m.start(&settings, 18790).await.unwrap();
+            m.start(&settings, 18790, false).await.unwrap();
             assert!(m.is_borrowed());
             assert_eq!(
                 m.stop().await.unwrap(),
@@ -1222,14 +1894,14 @@ mod tests {
             );
             assert!(writes.lock().unwrap().is_empty());
             *cfg.lock().unwrap() = json!({});
-            m.start(&settings, 18790).await.unwrap();
+            m.start(&settings, 18790, false).await.unwrap();
             assert!(m.is_owned());
             drop(m);
             let mut recovered = manager();
             assert_eq!(recovered.stop().await.unwrap(), TunnelStopOutcome::Stopped);
             assert_eq!(writes.lock().unwrap().len(), 2);
             assert!(writes.lock().unwrap()[1].ends_with("--https=8443 off"));
-            recovered.start(&settings, 18790).await.unwrap();
+            recovered.start(&settings, 18790, false).await.unwrap();
             cfg.lock().unwrap()["Web"]["test:8443"]["Handlers"]["/other"] =
                 json!({"Proxy":"http://127.0.0.1:3333"});
             assert_eq!(
@@ -1652,7 +2324,7 @@ exec /bin/sleep 15
             https_port: 8443,
             ..Default::default()
         };
-        let err = manager.start(&settings, 18790).await.unwrap_err();
+        let err = manager.start(&settings, 18790, false).await.unwrap_err();
         assert!(
             err.contains("HTTPS Certificates"),
             "unexpected error: {err}"
@@ -1660,6 +2332,122 @@ exec /bin/sleep 15
         assert!(manager.configuration_conflict);
         assert!(writes.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&profile.home);
+    }
+
+    #[tokio::test]
+    async fn borrowed_mapping_skips_https_preflight_when_cert_domains_empty() {
+        // Regression test for #24: the reporter's verified workaround was to
+        // pre-create the Serve mapping manually, and the maintainer confirmed
+        // in #24 that such mappings are still borrowed directly. start() must
+        // therefore not run the HTTPS Certificates preflight when a matching
+        // mapping already exists — even if the tailnet reports no CertDomains.
+        let profile = RuntimeProfile {
+            kind: crate::profile::ProfileKind::Production,
+            onboarding_qa: false,
+            home: std::env::temp_dir().join(crate::core::token::generate()),
+        };
+        std::fs::create_dir(&profile.home).unwrap();
+
+        let manual = json!({"Web":{"test:8443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:18790"}}}},
+            "TCP":{"8443":{"HTTPS":true}},"AllowFunnel":{"test:8443":false}});
+        let cfg = Arc::new(Mutex::new(manual));
+        let writes = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (cfg_ref, writes_ref) = (cfg.clone(), writes.clone());
+
+        let mut manager = TunnelManager::new(profile.clone());
+        manager.test_cli = Some(Box::new(move |args| {
+            if args == ["status", "--json"] {
+                return Ok(json!({
+                    "BackendState": "Running",
+                    "Self": { "Online": true },
+                    "CertDomains": []
+                })
+                .to_string());
+            }
+            if args.get(1) == Some(&"status") {
+                return Ok(cfg_ref.lock().unwrap().to_string());
+            }
+            writes_ref.lock().unwrap().push(args.join(" "));
+            Ok(String::new())
+        }));
+
+        let settings = ProviderSettings {
+            kind: ProviderKind::TailscaleServe,
+            https_port: 8443,
+            ..Default::default()
+        };
+
+        let obs = manager.start(&settings, 18790, false).await.unwrap();
+        assert!(obs.configured);
+        assert!(manager.is_borrowed());
+        assert!(!manager.configuration_conflict);
+        assert!(writes.lock().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&profile.home);
+    }
+
+    #[test]
+    fn tailscale_https_preflight_rejects_blank_or_malformed_cert_domains() {
+        // The existing preflight test covers [] and null. Only a non-blank
+        // string entry proves HTTPS Certificates are enabled, so blank
+        // entries and non-array shapes must keep failing the preflight.
+        for cert_domains in [json!([""]), json!(["  "]), json!("host.ts.net"), json!(123)] {
+            let err = check_tailscale_https_ready(&json!({
+                "BackendState": "Running",
+                "CertDomains": cert_domains
+            }))
+            .unwrap_err();
+            assert!(
+                err.contains("HTTPS Certificates"),
+                "unexpected error: {err}"
+            );
+        }
+
+        // One usable entry among blanks is enough.
+        assert!(
+            check_tailscale_https_ready(&json!({
+                "BackendState": "Running",
+                "CertDomains": ["", "host.tailnet.ts.net"]
+            }))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn cli_timeout_messages_cover_status_tunnel_create_and_serve_off() {
+        // Branches of cli_timeout_for_args / summarize_cli_subcommand that
+        // cli_timeouts_and_redacted_timeout_messages does not pin yet.
+        assert_eq!(
+            cli_timeout_for_args(&["tunnel", "create", "my-secret-id"]),
+            CLI_CLOUDFLARE_WRITE_TIMEOUT
+        );
+        let create_msg = format_cli_timeout_error(
+            &["tunnel", "create", "my-secret-id"],
+            CLI_CLOUDFLARE_WRITE_TIMEOUT,
+        );
+        assert_eq!(
+            create_msg,
+            "命令超时（tunnel create，等待 30 秒），子进程已取消"
+        );
+        assert!(!create_msg.contains("my-secret-id"));
+
+        // The exact argument shape stop() uses to remove a mapping it created.
+        assert_eq!(
+            cli_timeout_for_args(&["serve", "--https=8443", "off"]),
+            CLI_WRITE_TIMEOUT
+        );
+        let off_msg =
+            format_cli_timeout_error(&["serve", "--https=8443", "off"], CLI_WRITE_TIMEOUT);
+        assert_eq!(
+            off_msg,
+            "命令超时（serve --https=8443 off，等待 90 秒），子进程已取消"
+        );
+
+        let status_msg = format_cli_timeout_error(&["status", "--json"], CLI_READ_TIMEOUT);
+        assert_eq!(
+            status_msg,
+            "命令超时（status --json，等待 15 秒），子进程已取消"
+        );
     }
 
     #[test]
@@ -1812,7 +2600,7 @@ exec /bin/sleep 15
             }
             Ok(String::new())
         }));
-        let obs = manager.start(&settings, 18790).await.unwrap();
+        let obs = manager.start(&settings, 18790, false).await.unwrap();
         assert!(obs.configured);
         assert_eq!(obs.url.as_deref(), Some("https://node.tailnet.ts.net"));
         assert!(manager.is_owned());
@@ -1821,5 +2609,63 @@ exec /bin/sleep 15
         assert_eq!(manager.stop().await.unwrap(), TunnelStopOutcome::Stopped);
         assert_eq!(writes.lock().unwrap().len(), 2);
         std::fs::remove_dir_all(profile.home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cloudflare_output_redacts_exit_detail_and_edge_ready_handles_keepalive() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut output = CloudflareOutput::default();
+        output.observe_line(b"INF Starting metrics server on 127.0.0.1:41234/metrics");
+        assert_eq!(output.port, 41234);
+        output.observe_line(
+            b"ERR Failed to load credentials from C:\\Users\\Alice\\.cloudflared\\cred.json for https://secret.example.com token=mfa_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        );
+        let summary = output.summarize_exit(None).expect("exit summary");
+        assert!(summary.contains("Failed to load credentials"));
+        assert!(summary.contains("[path]"));
+        assert!(summary.contains("[url]"));
+        assert!(summary.contains("[已隐藏令牌]"));
+        assert!(!summary.contains("Alice"));
+        assert!(!summary.contains("secret.example.com"));
+        assert!(!summary.contains("mfa_aaa"));
+
+        // 1) Keep-alive + Content-Length: server holds connection open, edge_ready must still succeed promptly
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"status":200,"readyConnections":4}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        assert!(edge_ready(port).await);
+        server.abort();
+
+        // 2) Chunked + readyConnections=0 returns false
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let server2 = tokio::spawn(async move {
+            let (mut sock, _) = listener2.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"status":503,"readyConnections":0}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        assert!(!edge_ready(port2).await);
+        server2.abort();
     }
 }
