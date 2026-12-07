@@ -159,6 +159,14 @@ fn resolve_exec_approval(
     state.resolve_exec_approval(&id, decision)
 }
 #[tauri::command]
+async fn resolve_connection_switch(
+    id: String,
+    approve: bool,
+    state: tauri::State<'_, Services>,
+) -> Result<bool, String> {
+    state.inner().resolve_connection_switch(&id, approve)
+}
+#[tauri::command]
 fn revoke_exec_sessions(state: tauri::State<'_, Services>) {
     state.revoke_exec_sessions();
 }
@@ -337,7 +345,7 @@ async fn save_provider(
     provider: ProviderSettings,
     state: tauri::State<'_, Services>,
 ) -> Result<(), String> {
-    state.set_provider(provider).await
+    state.set_provider(provider, false).await
 }
 #[tauri::command]
 async fn rotate_file_token(state: tauri::State<'_, Services>) -> Result<(), String> {
@@ -502,6 +510,7 @@ async fn export_logs(
     default_name: String,
     format: String,
     content: String,
+    redact_private: Option<bool>,
     app: tauri::AppHandle,
     state: tauri::State<'_, Services>,
 ) -> Result<Option<String>, String> {
@@ -530,9 +539,19 @@ async fn export_logs(
         format!("{clean_name}.{ext}")
     };
     let language = state.desktop_state().language;
-    let redacted = state
+    let redact_private = redact_private.unwrap_or(true);
+    let token_redacted = state
         .logs
         .redact_text(&state.api.audit().redact_text(&content));
+    let snapshot = state.snapshot();
+    let install_kind = updater::install_kind(&state.profile).as_str();
+    let final_content = prepare_export_payload(
+        &snapshot,
+        install_kind,
+        ext,
+        &token_redacted,
+        redact_private,
+    );
     tauri::async_runtime::spawn_blocking(move || {
         let picked = app
             .dialog()
@@ -555,12 +574,163 @@ async fn export_logs(
         if path.extension().is_none() {
             path.set_extension(ext);
         }
-        std::fs::write(&path, redacted.as_bytes())
+        std::fs::write(&path, final_content.as_bytes())
             .map_err(|_| "写入导出文件失败，请检查目标目录权限".to_string())?;
         Ok(Some(path.to_string_lossy().into_owned()))
     })
     .await
     .map_err(|_| "导出日志任务未完成".to_string())?
+}
+
+fn collect_export_private_literals(snapshot: &service::Snapshot) -> Vec<String> {
+    let mut literals = Vec::new();
+    if let Some(url) = &snapshot.status.url {
+        literals.push(url.clone());
+    }
+    if !snapshot.desktop.provider.hostname.trim().is_empty() {
+        literals.push(snapshot.desktop.provider.hostname.clone());
+    }
+    if !snapshot.desktop.provider.tunnel_id.trim().is_empty() {
+        literals.push(snapshot.desktop.provider.tunnel_id.clone());
+    }
+    if let Some(saved) = &snapshot.desktop.saved_cloudflare {
+        if !saved.hostname.trim().is_empty() {
+            literals.push(saved.hostname.clone());
+        }
+        if !saved.tunnel_id.trim().is_empty() {
+            literals.push(saved.tunnel_id.clone());
+        }
+    }
+    if !snapshot.home.trim().is_empty() {
+        literals.push(snapshot.home.clone());
+    }
+    if let Some(policy) = &snapshot.file_access {
+        for path in policy.roots.values() {
+            literals.push(path.to_string_lossy().into_owned());
+        }
+    }
+    literals
+}
+
+fn csv_escape_cell(value: &str) -> String {
+    if value.contains([',', '"', '\r', '\n']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_owned()
+    }
+}
+
+fn prepare_export_payload(
+    snapshot: &service::Snapshot,
+    install_kind: &str,
+    format: &str,
+    token_redacted_content: &str,
+    redact_private: bool,
+) -> String {
+    let body = if redact_private {
+        let literals = collect_export_private_literals(snapshot);
+        core::audit::redact_export_private(token_redacted_content, &literals)
+    } else {
+        token_redacted_content.to_owned()
+    };
+    let configured_https_port =
+        if snapshot.desktop.provider.kind == profile::ProviderKind::CloudflareNamed {
+            None
+        } else {
+            Some(snapshot.desktop.provider.effective_https_port())
+        };
+    let exposure = match snapshot.desktop.provider.kind {
+        profile::ProviderKind::TailscaleServe => "tailnet",
+        profile::ProviderKind::Tailscale | profile::ProviderKind::CloudflareNamed => "public",
+    };
+    let index_state = serde_json::to_value(&snapshot.index_status)
+        .ok()
+        .and_then(|v| v.get("state").and_then(Value::as_str).map(str::to_owned))
+        .unwrap_or_else(|| "unknown".into());
+    let exported_at = core::audit::now_iso();
+    let env_snapshot = json!({
+        "kind": "environment",
+        "ts": exported_at,
+        "version": snapshot.version,
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "install_kind": install_kind,
+        "profile": snapshot.profile,
+        "provider": snapshot.desktop.provider.kind,
+        "exposure": exposure,
+        "configured_https_port": configured_https_port,
+        "effective_https_port": snapshot.status.effective_https_port,
+        "relocated_from": snapshot.status.relocated_from,
+        "api_port": snapshot.status.api_port,
+        "health": snapshot.status.health,
+        "api_up": snapshot.status.api_up,
+        "funnel_up": snapshot.status.funnel_up,
+        "dependencies": snapshot.dependencies,
+        "index_state": index_state,
+        "ntfs_search_service": snapshot.ntfs_search_service,
+        "exec_enabled": snapshot.exec_enabled,
+        "remote_approval_enabled": snapshot.remote_approval.enabled,
+        "redacted_private": redact_private,
+    });
+    if format == "jsonl" {
+        let header_line = serde_json::to_string(&env_snapshot).unwrap_or_default();
+        if body.is_empty() {
+            format!("{header_line}\n")
+        } else {
+            format!("{header_line}\n{body}")
+        }
+    } else {
+        let port_label = snapshot
+            .status
+            .effective_https_port
+            .or(configured_https_port)
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "none".into());
+        let tailscale_ready = snapshot
+            .dependencies
+            .get("tailscale")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let cloudflared_ready = snapshot
+            .dependencies
+            .get("cloudflared")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let summary = format!(
+            "version={} os={}/{} install={} provider={:?} exposure={} https_port={} api_port={} health={:?} tailscale={} cloudflared={} index={} redacted={}",
+            snapshot.version,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            install_kind,
+            snapshot.desktop.provider.kind,
+            exposure,
+            port_label,
+            snapshot.status.api_port,
+            snapshot.status.health,
+            tailscale_ready,
+            cloudflared_ready,
+            index_state,
+            redact_private,
+        );
+        // Align with the 14 CSV columns produced by log-export-dialog.tsx:
+        // ts,kind,category,token_name,actor,result,method,endpoint,root,path,error,message,bytes,persisted
+        let env_row = format!(
+            "{},environment,service,,,info,,,,,,{},,true",
+            csv_escape_cell(&exported_at),
+            csv_escape_cell(&summary),
+        );
+        let (bom, rest) = match body.strip_prefix('\u{feff}') {
+            Some(stripped) => ("\u{feff}", stripped),
+            None => ("", body.as_str()),
+        };
+        if let Some((first_line, tail)) = rest.split_once("\r\n") {
+            format!("{bom}{first_line}\r\n{env_row}\r\n{tail}")
+        } else if let Some((first_line, tail)) = rest.split_once('\n') {
+            format!("{bom}{first_line}\n{env_row}\n{tail}")
+        } else {
+            format!("{bom}{env_row}\r\n{rest}")
+        }
+    }
 }
 #[tauri::command]
 async fn check_legacy(state: tauri::State<'_, Services>) -> Result<legacy::LegacyState, String> {
@@ -646,6 +816,13 @@ async fn restore_legacy(state: tauri::State<'_, Services>) -> Result<(), String>
         "旧系统已按原 Enabled/Running 状态恢复，桌面服务保持暂停",
     );
     Ok(())
+}
+#[tauri::command]
+async fn check_tailscale_preflight(
+    force: Option<bool>,
+    state: tauri::State<'_, Services>,
+) -> Result<Option<tunnel::TailscalePreflight>, String> {
+    Ok(state.tailscale_preflight(force == Some(true)).await)
 }
 #[tauri::command]
 fn open_tool_setup(tool: String, app: tauri::AppHandle) -> Result<(), String> {
@@ -816,49 +993,73 @@ async fn test_public_connection(
             "公网地址无效"
         }
     })?;
-    let result = async {
+    let result: Result<(), (&'static str, String)> = async {
         let mut response = client
             .get(endpoint)
             .bearer_auth(&credential)
             .send()
             .await
-            .map_err(|_| {
-                if tailnet_only {
+            .map_err(|err| {
+                let msg = if tailnet_only {
                     "Tailnet 请求失败，请检查 Tailscale 登录、DNS 和证书"
                 } else {
                     "公网请求失败，请检查网络、DNS 和证书"
-                }
+                };
+                (
+                    msg,
+                    format!(
+                        "stage=connect {}",
+                        summarize_public_probe_reqwest_error(&err)
+                    ),
+                )
             })?;
         if response.status() != reqwest::StatusCode::OK {
-            return Err(if tailnet_only {
+            let msg = if tailnet_only {
                 "Tailnet 入口没有返回成功健康响应"
             } else {
                 "公网入口没有返回成功健康响应"
-            });
+            };
+            return Err((
+                msg,
+                format!("stage=status http={}", response.status().as_u16()),
+            ));
         }
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| {
-            if tailnet_only {
+        while let Some(chunk) = response.chunk().await.map_err(|err| {
+            let msg = if tailnet_only {
                 "Tailnet 响应读取失败"
             } else {
                 "公网响应读取失败"
-            }
+            };
+            (
+                msg,
+                format!(
+                    "stage=read received={}B {}",
+                    bytes.len(),
+                    summarize_public_probe_reqwest_error(&err)
+                ),
+            )
         })? {
             if bytes.len() + chunk.len() > 65536 {
-                return Err(if tailnet_only {
+                let msg = if tailnet_only {
                     "Tailnet 响应超出健康接口限制"
                 } else {
                     "公网响应超出健康接口限制"
-                });
+                };
+                return Err((msg, "stage=read payload_too_large>65536B".into()));
             }
             bytes.extend_from_slice(&chunk);
         }
         let body: Value = serde_json::from_slice(&bytes).map_err(|_| {
-            if tailnet_only {
+            let msg = if tailnet_only {
                 "Tailnet 响应不是文件服务 JSON"
             } else {
                 "公网响应不是文件服务 JSON"
-            }
+            };
+            (
+                msg,
+                format!("stage=json invalid_json bytes={}", bytes.len()),
+            )
         })?;
         let matches_protocol = if agent_context.is_some() {
             core::api::matches_agent_health(&body)
@@ -866,11 +1067,15 @@ async fn test_public_connection(
             body["ok"] == true && body["version"] == "0.3"
         };
         if !matches_protocol {
-            return Err(if tailnet_only {
+            let msg = if tailnet_only {
                 "Tailnet 响应与文件协议不匹配"
             } else {
                 "公网响应与文件协议不匹配"
-            });
+            };
+            return Err((
+                msg,
+                format!("stage=protocol unexpected_payload bytes={}", bytes.len()),
+            ));
         }
         Ok(())
     }
@@ -878,7 +1083,13 @@ async fn test_public_connection(
     if let Some((_probe_secret, probe_guard, token_version, policy)) = agent_context {
         drop(probe_guard);
         state
-            .mark_agent_public_result(&status, token_version.as_deref(), &policy, result.is_ok())
+            .mark_agent_public_result(
+                &status,
+                token_version.as_deref(),
+                &policy,
+                result.is_ok(),
+                result.as_ref().err().map(|(_, detail)| detail.as_str()),
+            )
             .await?;
         return result
             .map(|()| {
@@ -890,7 +1101,7 @@ async fn test_public_connection(
                     }
                 })
             })
-            .map_err(str::to_owned);
+            .map_err(|(msg, _)| msg.to_owned());
     }
     match result {
         Ok(()) => {
@@ -903,6 +1114,11 @@ async fn test_public_connection(
                     "公网健康接口已验证；仍需 Muse 来源端读写验收"
                 },
             )?;
+            state.logs.runtime_event(
+                core::audit::RuntimeLogCategory::Health,
+                "info",
+                "入口健康检查已通过（旧版 /api）",
+            );
             Ok(json!({
                 "message": if tailnet_only {
                     "Tailnet 健康接口验证通过，尚未代替 Muse 读写验收"
@@ -911,11 +1127,49 @@ async fn test_public_connection(
                 }
             }))
         }
-        Err(e) => {
-            state.mark_public_result(&status, false, e)?;
-            Err(e.into())
+        Err((msg, detail)) => {
+            state.logs.runtime_event(
+                core::audit::RuntimeLogCategory::Health,
+                "warning",
+                &format!("入口健康检查未通过（旧版 /api，{detail}）"),
+            );
+            state.mark_public_result(&status, false, msg)?;
+            Err(msg.into())
         }
     }
+}
+fn summarize_public_probe_reqwest_error(err: &reqwest::Error) -> String {
+    let kind = if err.is_timeout() {
+        "timeout"
+    } else if err.is_connect() {
+        "connect"
+    } else if err.is_body() {
+        "body"
+    } else if err.is_decode() {
+        "decode"
+    } else if err.is_redirect() {
+        "redirect"
+    } else if err.is_request() {
+        "request"
+    } else {
+        "transport"
+    };
+    let mut parts = vec![format!("kind={kind}")];
+    if let Some(code) = err.status() {
+        parts.push(format!("http={}", code.as_u16()));
+    }
+    let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err);
+    while let Some(current) = source {
+        if let Some(io_err) = current.downcast_ref::<std::io::Error>() {
+            match io_err.raw_os_error() {
+                Some(code) => parts.push(format!("io={:?}(os={code})", io_err.kind())),
+                None => parts.push(format!("io={:?}", io_err.kind())),
+            }
+            break;
+        }
+        source = current.source();
+    }
+    parts.join(" ")
 }
 fn public_http_client() -> Result<reqwest::Client, String> {
     // reqwest's rustls-no-provider requires an explicit process provider even
@@ -934,6 +1188,55 @@ mod updater_tests {
     fn public_tls_client_constructs_without_first_checking_updates() {
         assert!(public_http_client().is_ok());
         assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+    }
+
+    #[test]
+    fn export_payload_prepends_environment_snapshot_and_honors_private_redaction() {
+        let home = std::env::temp_dir().join(format!("muse-export-{}", core::token::generate()));
+        std::fs::create_dir_all(&home).unwrap();
+        let profile = RuntimeProfile {
+            kind: profile::ProfileKind::Development,
+            home: home.clone(),
+            onboarding_qa: false,
+        };
+        let controller = ServiceController::open(profile);
+        let mut snapshot = controller.snapshot();
+        snapshot.desktop.provider.hostname = "secret.example.com".into();
+        snapshot.desktop.provider.tunnel_id = "cf-tunnel-secret-999".into();
+
+        let sample_jsonl = format!(
+            "{{\"ts\":\"2026-12-06T12:00:00Z\",\"level\":\"error\",\"category\":\"health\",\"message\":\"probe 127.0.0.1:18790 failed for https://my-pc.tail99.ts.net and secret.example.com at {}\"}}\n",
+            home.to_string_lossy().replace('\\', r"\\")
+        );
+        let out_redacted =
+            prepare_export_payload(&snapshot, "installed", "jsonl", &sample_jsonl, true);
+        let lines: Vec<&str> = out_redacted.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let header: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(header["kind"], "environment");
+        assert_eq!(header["install_kind"], "installed");
+        assert_eq!(header["redacted_private"], true);
+        let row: Value = serde_json::from_str(lines[1]).unwrap();
+        let msg = row["message"].as_str().unwrap();
+        assert!(msg.contains("127.0.0.1:18790"));
+        assert!(!msg.contains("secret.example.com"));
+        assert!(!msg.contains("my-pc.tail99.ts.net"));
+        assert!(!msg.contains("muse-export-"));
+
+        let out_raw = prepare_export_payload(&snapshot, "installed", "jsonl", &sample_jsonl, false);
+        assert!(out_raw.contains("secret.example.com"));
+
+        let sample_csv = "\u{feff}ts,kind,category,token_name,actor,result,method,endpoint,root,path,error,message,bytes,persisted\r\n2026-12-06T12:00:00Z,runtime,health,,,error,,,,,,failed secret.example.com,,true\r\n";
+        let csv_out = prepare_export_payload(&snapshot, "portable", "csv", sample_csv, true);
+        assert!(csv_out.starts_with('\u{feff}'));
+        let csv_lines: Vec<&str> = csv_out.trim_start_matches('\u{feff}').lines().collect();
+        assert_eq!(csv_lines.len(), 3);
+        assert!(csv_lines[1].contains(",environment,service,"));
+        assert!(csv_lines[1].contains("install=portable"));
+        assert!(!csv_lines[2].contains("secret.example.com"));
+
+        drop(controller);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1056,28 +1359,105 @@ pub fn run() {
             startup.prewarm_file_search();
             {
                 use crate::core::exec_runtime::ApprovalEvent;
+                use crate::core::tunnel_switch::SwitchPromptEvent;
                 let handle = app.handle().clone();
                 let events = startup.clone();
                 let auto_shown = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let approval_topmost = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                startup.attach_approval_notifier(Arc::new(move |event| {
-                    let main_handle = handle.clone();
+                let has_local_prompt = |svc: &ServiceController| -> bool {
+                    svc.has_pending_connection_switch()
+                        || (svc.should_popup_local_desktop() && svc.pending_approval_count() > 0)
+                };
+                {
+                    let handle = handle.clone();
                     let events = events.clone();
                     let auto_shown = auto_shown.clone();
                     let approval_topmost = approval_topmost.clone();
-                    let _ = handle.run_on_main_thread(move || {
-                        let visible = main_handle
-                            .get_webview_window("main")
-                            .and_then(|w| w.is_visible().ok())
-                            .unwrap_or(false);
-                        match event {
-                            ApprovalEvent::Requested => {
-                                if events.should_popup_local_desktop() {
+                    startup.attach_approval_notifier(Arc::new(move |event| {
+                        let main_handle = handle.clone();
+                        let events = events.clone();
+                        let auto_shown = auto_shown.clone();
+                        let approval_topmost = approval_topmost.clone();
+                        let _ = handle.run_on_main_thread(move || {
+                            let visible = main_handle
+                                .get_webview_window("main")
+                                .and_then(|w| w.is_visible().ok())
+                                .unwrap_or(false);
+                            match event {
+                                ApprovalEvent::Requested => {
+                                    if events.should_popup_local_desktop() {
+                                        if !visible {
+                                            auto_shown.store(true, Ordering::Release);
+                                        }
+                                        if let Ok(window) = tray::open_main(&main_handle) {
+                                            // Windows 后台窗口调用 SetForegroundWindow 会被系统拦截，临时置顶才能立即弹出到当前视口上方
+                                            let _ = window.set_always_on_top(true);
+                                            approval_topmost.store(true, Ordering::Release);
+                                            let _ = window.request_user_attention(Some(
+                                                tauri::UserAttentionType::Critical,
+                                            ));
+                                            let _ = window.set_focus();
+                                            let _ =
+                                                window.emit("bridge-snapshot", events.snapshot());
+                                        }
+                                    } else if let Some(window) =
+                                        main_handle.get_webview_window("main")
+                                        && visible
+                                    {
+                                        let _ = window.emit("bridge-snapshot", events.snapshot());
+                                    }
+                                    tray::refresh(&main_handle);
+                                }
+                                ApprovalEvent::Drained => {
+                                    if let Some(window) = main_handle.get_webview_window("main") {
+                                        let _ = window.emit("bridge-snapshot", events.snapshot());
+                                        if !has_local_prompt(&events) {
+                                            if approval_topmost.swap(false, Ordering::AcqRel) {
+                                                let _ = window.set_always_on_top(false);
+                                                let _ = window.request_user_attention(None);
+                                            }
+                                            if auto_shown.swap(false, Ordering::AcqRel)
+                                                && window.hide().is_ok()
+                                            {
+                                                let _ = window.emit("desktop-visibility", false);
+                                            }
+                                        }
+                                    }
+                                    tray::refresh(&main_handle);
+                                }
+                                ApprovalEvent::Updated => {
+                                    if let Some(window) = main_handle.get_webview_window("main")
+                                        && visible
+                                    {
+                                        let _ = window.emit("bridge-snapshot", events.snapshot());
+                                    }
+                                    tray::refresh(&main_handle);
+                                }
+                            }
+                        });
+                    }));
+                }
+                {
+                    let handle = handle.clone();
+                    let events = events.clone();
+                    let auto_shown = auto_shown.clone();
+                    let approval_topmost = approval_topmost.clone();
+                    startup.attach_switch_notifier(Arc::new(move |event| {
+                        let main_handle = handle.clone();
+                        let events = events.clone();
+                        let auto_shown = auto_shown.clone();
+                        let approval_topmost = approval_topmost.clone();
+                        let _ = handle.run_on_main_thread(move || {
+                            let visible = main_handle
+                                .get_webview_window("main")
+                                .and_then(|w| w.is_visible().ok())
+                                .unwrap_or(false);
+                            match event {
+                                SwitchPromptEvent::Requested => {
                                     if !visible {
                                         auto_shown.store(true, Ordering::Release);
                                     }
                                     if let Ok(window) = tray::open_main(&main_handle) {
-                                        // Windows 后台窗口调用 SetForegroundWindow 会被系统拦截，临时置顶才能立即弹出到当前视口上方
                                         let _ = window.set_always_on_top(true);
                                         approval_topmost.store(true, Ordering::Release);
                                         let _ = window.request_user_attention(Some(
@@ -1086,39 +1466,37 @@ pub fn run() {
                                         let _ = window.set_focus();
                                         let _ = window.emit("bridge-snapshot", events.snapshot());
                                     }
-                                } else if let Some(window) = main_handle.get_webview_window("main")
-                                    && visible
-                                {
-                                    let _ = window.emit("bridge-snapshot", events.snapshot());
+                                    tray::refresh(&main_handle);
                                 }
-                                tray::refresh(&main_handle);
-                            }
-                            ApprovalEvent::Drained => {
-                                if let Some(window) = main_handle.get_webview_window("main") {
-                                    let _ = window.emit("bridge-snapshot", events.snapshot());
-                                    if approval_topmost.swap(false, Ordering::AcqRel) {
-                                        let _ = window.set_always_on_top(false);
-                                        let _ = window.request_user_attention(None);
+                                SwitchPromptEvent::Drained => {
+                                    if let Some(window) = main_handle.get_webview_window("main") {
+                                        let _ = window.emit("bridge-snapshot", events.snapshot());
+                                        if !has_local_prompt(&events) {
+                                            if approval_topmost.swap(false, Ordering::AcqRel) {
+                                                let _ = window.set_always_on_top(false);
+                                                let _ = window.request_user_attention(None);
+                                            }
+                                            if auto_shown.swap(false, Ordering::AcqRel)
+                                                && window.hide().is_ok()
+                                            {
+                                                let _ = window.emit("desktop-visibility", false);
+                                            }
+                                        }
                                     }
-                                    if auto_shown.swap(false, Ordering::AcqRel)
-                                        && window.hide().is_ok()
+                                    tray::refresh(&main_handle);
+                                }
+                                SwitchPromptEvent::Updated => {
+                                    if let Some(window) = main_handle.get_webview_window("main")
+                                        && visible
                                     {
-                                        let _ = window.emit("desktop-visibility", false);
+                                        let _ = window.emit("bridge-snapshot", events.snapshot());
                                     }
+                                    tray::refresh(&main_handle);
                                 }
-                                tray::refresh(&main_handle);
                             }
-                            ApprovalEvent::Updated => {
-                                if let Some(window) = main_handle.get_webview_window("main")
-                                    && visible
-                                {
-                                    let _ = window.emit("bridge-snapshot", events.snapshot());
-                                }
-                                tray::refresh(&main_handle);
-                            }
-                        }
-                    });
-                }));
+                        });
+                    }));
+                }
             }
             Ok(())
         })
@@ -1142,6 +1520,7 @@ pub fn run() {
             set_exec_enabled,
             set_legacy_api_enabled,
             resolve_exec_approval,
+            resolve_connection_switch,
             revoke_exec_sessions,
             set_remote_approval_config,
             create_remote_pairing_code,
@@ -1178,6 +1557,7 @@ pub fn run() {
             check_legacy,
             takeover_legacy,
             restore_legacy,
+            check_tailscale_preflight,
             open_tool_setup,
             cloudflare_action,
             test_public_connection,

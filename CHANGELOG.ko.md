@@ -8,6 +8,52 @@
 
 ## [Unreleased]
 
+## [v0.5.5] - 2026-12-07
+
+### 추가됨
+- **Tailscale HTTPS 포트 충돌 시 자동 재배치 지원**([#7](https://github.com/hangxianli/ShandianLink/pull/7), [@andyvandaric](https://github.com/andyvandaric) 기여): Tailscale Funnel / Serve 시작 시 설정된 HTTPS 포트가 다른 서비스에 의해 사용 중이면 사용 가능한 후보 포트로 자동 전환해 계속 실행하며, 연결 화면·설정 안내·`/agent/v1/connection`에 실제 바인딩 포트와 기존 포트 안내를 표시하고 저장된 포트 설정은 덮어쓰지 않습니다.
+  - Funnel은 설정 포트를 우선 시도한 뒤 `8443` / `443` / `10000` 순으로 폴백하고, Serve는 설정 포트부터 최대 10개 후보를 오름차순 탐색합니다(비어 있는 명시적 `443`은 유지하고 폴백 시 `443` 회피). `POST /agent/v1/connection/switch-request`로 로컬 확인된 전환은 확인 포트를 고정하며 충돌 시 임의 변경 대신 오류를 반환합니다.
+  - `TunnelStatus` / `TunnelObservation`에 런타임 전용 `effective_https_port`와 `relocated_from`만 게시하며(`desktop-state.json` 미수정), `reconcile_tunnel` 주기 점검에서도 메타데이터를 유지하고 UI에 4개 언어 배너를 1회만 렌더링합니다.
+- **로컬 설정 기반 `exec` 동시 실행 상한 지원**([#7](https://github.com/hangxianli/ShandianLink/pull/7), 관련 [#28](https://github.com/Aenvo/MuseLink/issues/28), [@andyvandaric](https://github.com/andyvandaric) 기여): 하드코딩되어 있던 4개 동시 실행 제한을 로컬 `config.json`에서 조정 가능한 유계 설정(기본 8, 유효 범위 1–32)으로 변경하고 단기 대기를 파일 작업 슬롯 밖으로 분리해 다중 에이전트 환경에서도 파일 API 지연을 줄였습니다.
+  - `core/config.rs`의 `BridgeConfig`에 `exec_concurrency_limit` 필드를 추가했습니다(로컬 설정 전용으로 `/agent/v1/*`나 원격 승인에서 수정 불가, `1..=32` 클램핑, 무제한 모드 미제공). `core/exec_runtime.rs`는 토큰 전체 전역 집계와 HTTP `429` 응답을 유지합니다.
+  - `agent_exec_submit`의 `wait_ms` 단기 대기를 `file_jobs` 세마포어 밖으로 이동하고 `ExecJobStatus::Running && wait_ms != Some(0)`일 때만 수행하도록 제한해 `AwaitingApproval` 요청이 즉시 `202`를 반환하며 `/read`·`/write`·`/list`를 막지 않습니다.
+
+- **격리된 Muse 진단 로그 API(`GET /agent/v1/logs`)**([#7](https://github.com/hangxianli/ShandianLink/pull/7)): `~/.muse-bridge` 원본 로그 파일 보호를 유지한 채 유효한 인증 Muse가 별도 설정 없이 자신의 마스킹된 감사 로그와 터널·인덱스·상태 런타임 이벤트만 안전하게 조회하여 원격 장애를 빠르게 진단할 수 있습니다.
+  - `GET /agent/v1/logs`는 활성화된 인증 Agent 토큰만 허용합니다(미인증·레거시 토큰·헬스 프로브 자격 증명 거부). 감사 로그는 호출 `token_id`로 엄격 격리해 다른 토큰·`/approval/*`·레거시 `/api/*`·`/internal/timed-grant`를 제외하고 `actor`의 원격 승인 기기 ID와 이름을 제거합니다.
+  - `Audit`에 화이트리스트 기반 `RuntimeLogCategory`(`tunnel` / `index` / `health` / `service`)를 도입해 미분류·내부 관리 이벤트를 차단하고, URL·로컬 포트·호스트 절대 경로·토큰을 마스킹하며 기본 30건(최대 50건)·32 KiB 이하 하드 상한(`truncated` 플래그 포함)으로 반환합니다.
+- **Muse 요청·로컬 확인 기반 터널 전환 및 Cloudflare 단계별 안내**([#7](https://github.com/hangxianli/ShandianLink/pull/7)): 인증된 Muse가 `GET /agent/v1/connection`으로 `tailscale_cli_ready` / `cloudflare_configured` 준비 플래그(도메인·자격 증명 비노출)를 확인하고 `POST /agent/v1/connection/switch-request`로 Serve / Funnel / Cloudflare 전환을 요청할 수 있습니다. AI 임의 전환은 금지되며 모든 방향(Funnel → Serve 포함)이 PC 전용 확인 창에서 승인된 뒤 약 500ms 지연 후 전환을 실행합니다.
+  - 유효한 `POST /agent/v1/connection/switch-request`는 현재 터널을 끊지 않고 `202 Accepted`를 반환하며 동일 토큰에서 `GET /agent/v1/connection/switch-request/{id}`로 결과를 조회할 수 있습니다. 로컬 확인 모달은 요청 Muse(이전 이름·로컬 메모 포함), 현재→대상 방식, 노출 범위 변화, 기존 URL 만료 경고를 표시하며 원격 `/approval` 대리 승인은 차단됩니다.
+  - Cloudflare 미구성 상태에서는 즉시 `409 cloudflare_not_configured`와 구조화된 단계별 안내를 반환해 사용자가 로컬 **연결** 탭의 네임드 터널 마법사로 설정하도록 안내합니다(자격 증명을 AI로 전달 금지). 또한 `DesktopState`에 `saved_cloudflare`를 보존해 Tailscale 전환 후에도 설정이 유지됩니다.
+
+### 수정 및 개선
+- **Tailscale 초기 연결 안내·사전 점검 및 상태 분류 개선**([#7](https://github.com/hangxianli/ShandianLink/pull/7)): `HTTPS Certificates` 미활성화 또는 Tailscale 미로그인 상태가 「포트 충돌 / 로컬 포트 충돌」로 잘못 표시되던 문제를 수정하고, 연결 페이지와 초기 설정 안내에서 Tailscale 로그인 및 `HTTPS Certificates` 상태를 비동기로 사전 점검해 DNS 설정 바로가기 및 다시 감지 버튼을 제공했습니다. 또한 누락된 도구 이름(`Tailscale` / `cloudflared`)을 명시하고 창으로 돌아올 때 의존성을 자동 재검사하도록 개선했습니다.
+  - `src/lib/connection-presentation.ts`와 `src/App.tsx`에서 `!api_up && health === "Conflict"`일 때만 로컬 포트 충돌로 표시하고, 터널 구성·사전 조건 미충족은 「연결 확인 필요」로 분류하며 `HTTPS Certificates` 오류 시 `open_tool_setup("tailscale_dns")` 바로가기 버튼을 함께 표시합니다.
+  - `src-tauri/src/tunnel.rs`, `service.rs`, `lib.rs`에 캐시 기반 비동기 명령 `check_tailscale_preflight`(`tailscale status --json`의 `BackendState`·`CertDomains` 분석)를 추가하고 Windows의 `%ProgramFiles%\Tailscale\tailscale.exe` 및 `%ProgramFiles(x86)%` 탐색 경로를 보강했으며, `src/lib/use-bridge.ts`가 도구 미감지 또는 사전 점검 미충족 상태에서 창이 다시 보일 때 자동 재검사하도록 수정했습니다.
+  - `src/pages/connection.tsx`, `src/components/setup-guide.tsx`, `src/components/connection-switch-dialog.tsx` 및 4개 언어 `README*.md`에서 `MagicDNS` / `HTTPS Certificates` 안내 카드와 DNS 바로가기 링크를 기본 Tailscale Funnel 및 초기 안내 2단계까지 확장하고, Muse 클라우드 PC 기준으로 Tailscale Serve와 Funnel 선택 조건을 명확히 정리했습니다.
+- **로그 및 진단 P2 업그레이드: 감사 오류 사유 노출, 위험도별 배지, 환경 스냅샷 포함 내보내기 및 Everything 저하 진단 로그**([#7](https://github.com/hangxianli/ShandianLink/pull/7)): 실패한 감사 기록과 `GET /agent/v1/logs`에 마스킹된 구체적 오류 요약을 추가하고, 로그 화면에 빨강/노랑 위험 배지 및 런타임 분류 태그를 적용했으며, 내보내기 파일에 환경 스냅샷 헤더와 기본 활성화된 로컬 경로·도메인 마스킹 스위치를 추가하고 Windows Everything 시작/NTFS 실패를 더 이상 묵음 처리하지 않고 기록합니다.
+  - `core/audit.rs`와 `core/api.rs`의 `AuditEntry`에 선택적 `error` 필드를 추가했습니다(`code >= 400`일 때 마스킹·최대 160자로 저장하며 `GET /agent/v1/logs`, 테이블 요약 및 상세 모달에 노출).
+  - `src/pages/logs.tsx`에서 `Badge`의 `danger`(`error` / `5xx` / `401` / `403`) 및 `warning`(`warning` / 기타 `4xx`) 변형을 적용하고 `info`와 HTTP `2xx`를 차분한 「정상」 결과로 통일했으며, 단일 분류 태그와 독립된 「작업 → 상세」 열, 상세 모달 상단의 구조화된 요약(유형·결과·출처·엔드포인트·경로·크기·실패 사유) 및 펼쳐진 JSON 보기로 정리했습니다. `src/components/log-export-dialog.tsx`와 `src-tauri/src/lib.rs`에서 JSONL/CSV 내보내기 첫 부분에 환경 스냅샷(버전/OS/아키텍처/설치 형태/터널/포트/의존성/인덱스 상태)을 포함하며 로컬 경로·URL·`*.ts.net`·사용자 지정 도메인·터널 ID 마스킹 옵션을 지원합니다.
+  - `core/everything.rs`에 `RuntimeLogCategory::Index` 경고(60초 중복 억제)를 연동해 디렉터리 준비 실패, 관리형/NTFS 인스턴스 시작 실패 및 비정상 종료, 볼륨 인덱스 검증 미완료 시 마스킹된 OS 오류 코드를 기록합니다.
+- **사용자 홈 디렉터리가 Junction/심볼릭 링크일 때 Agent 토큰 저장이 차단되던 문제 및 첫 실행 로그 쓰기 오류 수정**([#7](https://github.com/hangxianli/ShandianLink/pull/7))([#40](https://github.com/Aenvo/MuseLink/issues/40), [@applemoremore](https://github.com/applemoremore) 제보): Windows 디렉터리 Junction으로 이전된 사용자 프로필이나 Unix 심볼릭 링크 홈 환경에서도 Agent 토큰 생성·저장, 원격 승인 저장소, 인덱스 캐시 정리 및 홈 하위 일반 허용 폴더·바탕 화면 경로 인식이 오탐 차단되지 않도록 수정하고, 첫 실행 시 데이터 폴더 미생성으로 `entity not found`가 발생하던 문제도 함께 해결했습니다.
+  - `core/config.rs`, `profile.rs`, `service.rs`, `core/access_runtime.rs`에서 OS가 반환한 기준 디렉터리(`dirs::home_dir()`, `dirs::data_local_dir()`)만 정규화(일반 Windows 드라이브의 `\\?\` 접두사 제거)하고 허용 폴더 저장·로드 및 바탕 화면 경로 탐색에서도 선두 홈 접두사만 실제 경로로 치환합니다. `.muse-bridge` 자체, 자격 증명 파일 및 홈 하위 폴더의 Junction/심볼릭 링크는 기존과 같이 `reject_reparse_ancestors`와 핸들 검증으로 엄격히 차단합니다.
+  - `core/audit.rs`의 `Audit::append`에서 로그 파일을 열기 전 누락된 상위 디렉터리를 자동 생성하도록 보완(`storage::atomic_write`와 일관)해 Windows 첫 설치 실행 시 `server.log`의 `entity not found` 오류를 제거하고, Junction/심볼릭 링크 및 상위 디렉터리 생성 단위 테스트를 추가했습니다.
+
+- **내장 API 시작 상태 프로브 강화 및 상세 실패 진단 로그 기록**([#7](https://github.com/hangxianli/ShandianLink/pull/7))([#39](https://github.com/Aenvo/MuseLink/issues/39), [@zzahng87-cell](https://github.com/zzahng87-cell) 제보): 시작 및 주기 점검 상태 확인이 TCP FIN 종료를 기다리지 않고 `Content-Length` / `chunked` 본문 수신 완료 즉시 반환하도록 개선(`HTTP/1.0` 및 투명 루프백 프록시 대응)하고, 실패 시 정확한 단계·OS 오류 코드·마스킹된 상태 줄을 `server.log`에 기록합니다.
+  - `service.rs`의 `probe_owned_api` / `probe_owned_agent_api`를 `probe_local_http_health`로 통합하고 `Host: 127.0.0.1:<port>` 및 5초 제한 시간을 적용했습니다. 실패 시 `RuntimeLogCategory::Health`로 `stage`(`connect` / `write` / `read` / `status` / `body`), `ErrorKind`, OS 오류 코드, 수신 바이트 수, 축약 상태 줄만 기록(토큰 및 타 서비스 본문 비노출)하며 6개 시나리오의 크로스 플랫폼 단위 테스트를 추가했습니다.
+- **연결 테스트·Cloudflare 터널 종료·시작 오류의 실패 진단 로그 보강 및 업데이트 경고 필터 누락 수정**([#7](https://github.com/hangxianli/ShandianLink/pull/7)): 연결 테스트 실패, `cloudflared` 비정상 종료, 내장 API 작업 중단, 포트 바인딩 및 시작 구성 오류 시 마스킹된 실패 단계와 오류 코드를 `server.log`에 기록하도록 보강하고, 업데이트 경고가 **오류 및 경고** 필터에서 누락되던 문제를 수정했습니다.
+  - `lib.rs` / `service.rs`에서 `test_public_connection` 실패 시 실패 단계·HTTP 상태 코드·하위 IO 오류 코드를 `RuntimeLogCategory::Health`로 기록(URL 및 응답 본문 비노출)하고, `service.rs`에 `api_task` 종료 사유·`TcpListener::bind` OS 오류 코드·시작 구성 오류 기록 및 `Health` 상태별 `publish()` 로그 레벨 매핑(`Down`/`Conflict`는 `error`, `Degraded`는 `warning`)을 반영했습니다.
+  - `tunnel.rs`에서 `cloudflared` 종료 코드와 마스킹된 오류 출력(URL·호스트 경로·토큰 차단)을 수집하고 `edge_ready`를 `Host: 127.0.0.1:<port>` 및 HTTP 응답 경계 읽기 방식으로 강화했으며, `updater.rs`의 9곳 `"warn"`을 `"warning"`으로 통일하고 `audit.rs`의 잠금 `.unwrap()` 제거 및 기존 `"warn"` 로그 필터 호환성을 추가했습니다.
+
+### 엔지니어링 및 테스트 개선
+- **명령 승인 대기열 플러딩 방지 상한 강화**([#7](https://github.com/hangxianli/ShandianLink/pull/7)): `POST /agent/v1/exec` 승인 대기열에 토큰별·전역 하드 상한을 추가하여 폭주하거나 재시도 루프에 빠진 에이전트가 데스크톱 승인 창을 도배하거나 다른 Muse의 승인 흐름을 막는 상황을 방지했습니다.
+  - `core/exec_runtime.rs`에 토큰당 최대 8건(`MAX_PENDING_APPROVALS_PER_TOKEN`)·전역 최대 24건(`MAX_PENDING_APPROVALS`) 상한을 적용해 초과 시 HTTP `429`(`too many pending approvals; wait for approval or expiry`)를 반환하도록 하고 단위 테스트를 추가했습니다.
+- **Agent 토큰 저장소 직접 단위 테스트 추가**([#7](https://github.com/hangxianli/ShandianLink/pull/7), [@andyvandaric](https://github.com/andyvandaric) 기여): `core/agent_tokens.rs`에 해시 저장, 인증 조회, 레거시 마이그레이션 멱등성 및 저장소 로드 가드(버전·32개 상한·중복 ID·크기 상한) 직접 단위 테스트를 추가했습니다.
+- **프런트엔드 다국어 테이블 순도 빌드 가드 추가**([#7](https://github.com/hangxianli/ShandianLink/pull/7), [@andyvandaric](https://github.com/andyvandaric) 기여): `pnpm build` 전에 `messages.ts`의 영어·일본어·한국어 테이블에 타 언어 문자가 잘못 붙여넣기 되었는지 자동 검사하고 CI 단위 테스트에 연동했습니다.
+  - `muse-connector/scripts/check-en-purity.mjs` 및 `check-en-purity.test.mjs`를 병합하고 `japanese`의 한글 혼입·`korean`의 가나 혼입·0건 파싱 방지로 확장했으며 `.github/workflows/windows.yml`에 `node --test` 단계를 추가했습니다.
+- **Tailscale Serve/Funnel 시간 초과 및 대여 매핑 회귀 테스트 보강**([#7](https://github.com/hangxianli/ShandianLink/pull/7), 관련 [#24](https://github.com/Aenvo/MuseLink/issues/24), [@KammyAugust11](https://github.com/KammyAugust11) 기여): 대여 매핑의 HTTPS 사전 검사 생략, 빈 `CertDomains`, 나머지 시간 초과 문구 회귀 테스트를 고정했습니다.
+- **GitHub Actions Node.js 20 지원 중단 경고 제거**([#7](https://github.com/hangxianli/ShandianLink/pull/7)): 지원 중단 예정인 Node.js 20 대상 액션을 네이티브 Node.js 24 지원 메이저 버전으로 업그레이드했습니다.
+  - `.github/workflows/windows.yml`, `signpath-test.yml`을 `actions/checkout@v6`, `actions/setup-node@v6`, `pnpm/action-setup@v6`, `actions/upload-artifact@v7`, `actions/download-artifact@v8`로 업데이트했습니다.
+
 ## [v0.5.3] - 2026-12-06
 ### 추가됨
 - **백그라운드 자동 업데이트 확인, 2대 OS 네이티브 데스크톱 알림 및 트레이 새 버전 바로가기**([#6](https://github.com/hangxianli/ShandianLink/pull/6)): 메인 창이 시스템 트레이에 숨겨져 있어도 백그라운드에서 주기적으로 업데이트를 확인하며, 새 버전이 감지되면 Windows / macOS 네이티브 알림으로 알려 드립니다(단일 실행 세션 내 중복 알림은 억제하되, 앱 종료·재부팅 후 다음 실행 시 다시 알림. **설정 → 일반**에서 켜기/끄기 가능). 트레이 메뉴의 **새 버전 vX.Y.Z 사용 가능** 항목으로 업데이트 상세 모달을 바로 열 수 있습니다.

@@ -8,6 +8,52 @@
 
 ## [Unreleased]
 
+## [v0.5.5] - 2026-12-07
+
+### 新增功能
+- **Tailscale HTTPS 端口冲突自动重定位**（[#7](https://github.com/hangxianli/ShandianLink/pull/7)，感谢 [@andyvandaric](https://github.com/andyvandaric)）：启动 Tailscale Funnel / Serve 时若配置的 HTTPS 端口已被其他服务占用，自动探测并切换到可用候选端口运行，同时在连接页、引导页与 `/agent/v1/connection` 清晰展示实际生效端口与原端口提示，不静默篡改用户持久化的端口配置。
+  - Funnel 按已配置端口优先、随后依次回退 `8443` / `443` / `10000`；Serve 从已配置端口起连续探测最多 10 个候选端口（自由配置的 `443` 正常保留，回退探测自动避开 `443`）；经 `POST /agent/v1/connection/switch-request` 本机确认的切换严格锁定已确认端口，冲突时直接报错不漂移。
+  - 仅在运行时 `TunnelStatus` / `TunnelObservation` 发布 `effective_https_port` 与 `relocated_from`（不改写 `desktop-state.json`），并经 `reconcile_tunnel` 在后台巡检周期持续保留，前端统一按四语渲染单条提示。
+- **支持本机配置命令执行并发上限**（[#7](https://github.com/hangxianli/ShandianLink/pull/7)，关联 [#28](https://github.com/Aenvo/MuseLink/issues/28)，感谢 [@andyvandaric](https://github.com/andyvandaric)）：`exec` 全局并发上限由硬编码 4 调整为可在本地 `config.json` 配置的有界参数（默认 8、有效范围 1–32），并将短等待移出文件读写槽位，提升多 Agent 并行场景下的吞吐且不阻塞文件接口。
+  - 在 `core/config.rs` 的 `BridgeConfig` 新增 `exec_concurrency_limit` 字段（仅限本机配置文件读写，绝不经 `/agent/v1/*` 或远程审批修改，越界值钳位至 `1..=32`、无不限并发模式）；`core/exec_runtime.rs` 维持跨令牌全局计数，超限时仍返回 HTTP `429`。
+  - 将 `agent_exec_submit` 中的 `wait_ms` 短等待移至 `file_jobs` 信号量外且仅在 `ExecJobStatus::Running && wait_ms != Some(0)` 时触发，确保 `AwaitingApproval` 立即返回 `202` 且不阻塞 `/read`、`/write` 与 `/list`。
+
+- **受控隔离的 Muse 排障诊断日志（`GET /agent/v1/logs`）**（[#7](https://github.com/hangxianli/ShandianLink/pull/7)）：在严守 `~/.muse-bridge` 原始日志文件保护的前提下，任意已认证 Muse 均可直接查询自身脱敏后的访问审计与连接/索引/健康事件（无需额外配置），大幅提升远程排障效率。
+  - `GET /agent/v1/logs` 仅放行已认证且启用中的 Agent 令牌（拒绝未认证、旧令牌与健康探针）；审计日志严格按当前 `token_id` 过滤并剔除其他令牌、`/approval/*`、旧版 `/api/*` 与 `/internal/timed-grant`，同时剥离 `actor` 中的远程审批设备 ID 与昵称。
+  - `Audit` 新增结构化 `RuntimeLogCategory` 白名单（`tunnel` / `index` / `health` / `service`），默认未分类或内部管理事件一律不可见；对外返回进一步脱敏 URL、本地端口、宿主机绝对路径与令牌，默认限 30 条（上限 50 条）且整包硬截断 ≤ 32 KiB（附 `truncated` 标记）。
+- **由 Muse 发起、本机确认的受控通道切换与 Cloudflare 分步引导**（[#7](https://github.com/hangxianli/ShandianLink/pull/7)）：已认证的 Muse 现可通过 `GET /agent/v1/connection` 读取 `tailscale_cli_ready` / `cloudflare_configured` 可用性标记（不泄露域名或凭据），并通过 `POST /agent/v1/connection/switch-request` 请求切换 Serve / Funnel / Cloudflare；严禁 AI 静默切换，全部方向（含 Funnel → Serve）均在电脑端弹出专用本机确认窗，确认后延迟约 500ms 执行切换。
+  - `POST /agent/v1/connection/switch-request` 合法请求返回 `202 Accepted` 且不立即断开现有连接，并支持同令牌通过 `GET /agent/v1/connection/switch-request/{id}` 查询切换结果；本机确认弹窗清晰展示发起 Muse（含曾用名与备注）、当前→目标方式、暴露面变化与旧地址失效提示，且仅限本机桌面确认（不经远程 `/approval` 代点）。
+  - 目标为 Cloudflare 且本机尚未配置时，直接返回 `409 cloudflare_not_configured` 及结构化分步指引，引导用户在本机「连接」页使用命名隧道向导配置（绝不经 AI 传递凭据）；`DesktopState` 同步保留已填写过的 `saved_cloudflare` 命名隧道参数，避免切回 Tailscale 后丢失配置。
+
+### 问题修复与体验优化
+- **优化 Tailscale 首次接入引导、前置就绪检测与状态分类**（[#7](https://github.com/hangxianli/ShandianLink/pull/7)）：修正未开启 `HTTPS Certificates` 或未登录 Tailscale 时被误标为「端口冲突 / 本地端口冲突」的问题；在连接页与首次引导中提前异步检测 Tailscale 登录状态与 `HTTPS Certificates` 开关，并提供一键跳转 Tailscale DNS 管理页与「重新检测」入口；明确点名缺失工具（Tailscale / cloudflared）并在切回窗口时自动刷新依赖，消除先装 ShandianLink 后装 Tailscale 需等待缓存过期或重启的卡顿。
+  - `src/lib/connection-presentation.ts` 与 `src/App.tsx` 仅在 `!api_up && health === "Conflict"` 时标注为「端口冲突 / 本地端口冲突」，隧道配置或前提未就绪统一归为「连接需要处理」并在涉及 `HTTPS Certificates` 时附带直达 `open_tool_setup("tailscale_dns")` 的快捷按钮。
+  - `src-tauri/src/tunnel.rs`、`service.rs` 与 `lib.rs` 新增非阻塞缓存命令 `check_tailscale_preflight`（复用 `tailscale status --json` 解析 `BackendState` 与 `CertDomains`），同时在 Windows 补全 `%ProgramFiles%\Tailscale\tailscale.exe` 与 `%ProgramFiles(x86)%` 探测路径；`src/lib/use-bridge.ts` 在所需工具缺失或预检未就绪时随窗口恢复可见自动刷新依赖与预检结果。
+  - `src/pages/connection.tsx`、`src/components/setup-guide.tsx`、`src/components/connection-switch-dialog.tsx` 与四语 `README*.md` 将 `MagicDNS` / `HTTPS Certificates` 说明卡片与直达入口同步覆盖至默认 Tailscale Funnel 及首次引导步骤 2，并统一以「Muse 云电脑」口径明确 Tailscale Serve 与 Funnel 的适用条件。
+- **日志与排障能力 P2 升级：审计错误原因透出、红黄风险分层、排障包导出增强与 Everything 降级诊断**（[#7](https://github.com/hangxianli/ShandianLink/pull/7)）：请求失败时审计记录与 `GET /agent/v1/logs` 现附带脱敏后的具体错误摘要；日志页按红黄风险分层着色并展示运行日志分类标签；导出日志自动附带环境快照头并提供默认开启的「脱敏本机路径与域名」开关；Windows Everything 启动或 NTFS 模式异常不再静默吞错。
+  - `core/audit.rs` / `core/api.rs` 为 `AuditEntry` 增加可选 `error` 字段（`code >= 400` 时提取并脱敏响应 `error`，截断 ≤ 160 字符，同时透出至 `GET /agent/v1/logs` 与前端列表/详情弹窗）。
+  - `src/pages/logs.tsx` 复用 `Badge` 的 `danger`（`error` / `5xx` / `401` / `403`）与 `warning`（`warning` / 其余 `4xx`）变体，将常规 `info` 与 HTTP `2xx` 统一呈现为温和的「正常」结果，合并单行分类标签与独立「操作 → 详情」列，并在日志详情弹窗顶部提供结构化关键信息（类型、结果、来源、接口、路径、大小与失败原因）配合展开式 JSON 与细滚动条；`src/components/log-export-dialog.tsx` 与 `src-tauri/src/lib.rs` 在 JSONL/CSV 导出首部自动写入环境快照（版本/OS/架构/安装形态/通道/端口/依赖/索引状态），支持按需脱敏本机路径、URL、`*.ts.net`、自定义域名与隧道 ID。
+  - `core/everything.rs` 接入 `RuntimeLogCategory::Index` 节流告警（60 秒去重），在目录准备失败、托管实例/NTFS 进程异常退出或启动失败、卷索引校验未就绪时记录脱敏 OS 错误码而非静默 `.ok()` 降级。
+- **修复用户主目录为 Junction / 符号链接时无法保存 Agent 令牌及首次启动日志写入失败的问题**（[#7](https://github.com/hangxianli/ShandianLink/pull/7)）（[#40](https://github.com/Aenvo/MuseLink/issues/40)，感谢 [@applemoremore](https://github.com/applemoremore) 反馈）：当 Windows 用户主目录经 Directory Junction 迁移（或 Unix 主目录经符号链接挂载）时，不再误拦新建/保存 Agent 令牌、远程审批配置、索引缓存清理以及主目录下的常规授权目录与桌面路径识别，同时修复首次启动尚未创建数据目录时运行日志报错 `entity not found` 的问题。
+  - 在 `core/config.rs`、`profile.rs`、`service.rs` 与 `core/access_runtime.rs` 中仅对操作系统返回的主目录/本地数据目录基准（`dirs::home_dir()`、`dirs::data_local_dir()`）做规范化并剥离常规 Windows 盘符 `\\?\` 前缀，且保存/加载主目录下的授权目录及识别桌面路径时仅改写匹配的主目录前缀，绝不跟随 `.muse-bridge` 自身、其内凭证文件或主目录下任意子文件夹的 Junction/符号链接（仍由 `reject_reparse_ancestors` 与底层句柄检查严格拦截）。
+  - 在 `core/audit.rs` 的 `Audit::append` 写入前自动确保父目录存在（与 `storage::atomic_write` 一致），消除 Windows 首次安装启动时 `server.log` 报 `entity not found` 的现象，并补齐 Windows Junction 与目录自动创建的单元测试。
+
+- **加固内置 API 启动健康探针并输出精确失败诊断日志**（[#7](https://github.com/hangxianli/ShandianLink/pull/7)）（[#39](https://github.com/Aenvo/MuseLink/issues/39)，感谢 [@zzahng87-cell](https://github.com/zzahng87-cell) 反馈）：本机启动与巡检健康检查不再强依赖对端关闭 TCP 连接（按 `Content-Length` / `chunked` 读完即返回，兼容 `HTTP/1.0` 与透明回环代理），并在失败时于 `server.log` 记录具体失败阶段、错误码与脱敏状态行，大幅降低本地启动异常排查成本。
+  - 重构 `service.rs` 中的 `probe_owned_api` / `probe_owned_agent_api` 为统一 `probe_local_http_health`，使用 `Host: 127.0.0.1:<port>` 与 5 秒超时；失败时通过 `RuntimeLogCategory::Health` 记录脱敏的 `stage`（`connect` / `write` / `read` / `status` / `body`）、`ErrorKind`、OS 错误码、已读字节数与截断状态行（绝不记录令牌或第三方响应正文），并补齐 6 场景跨平台单元测试。
+- **补齐连接测试、隧道退出与服务启动的失败诊断日志，并修复更新告警筛选漏显**（[#7](https://github.com/hangxianli/ShandianLink/pull/7)）：点按「测试连接」失败、Cloudflare 隧道子进程意外退出、内置 API 后台任务异常中断或端口绑定/启动配置出错时，现都会在 `server.log` 留下脱敏后的阶段与错误码；同时统一更新模块日志级别，修复「错误与警告」筛选漏掉更新告警的问题。
+  - `lib.rs` / `service.rs` 在 `test_public_connection` 失败时通过 `RuntimeLogCategory::Health` 记录脱敏失败阶段、HTTP 状态码与底层 IO 错误码（不记录公网 URL 与响应体）；`service.rs` 同步补记 `api_task` 退出原因、`TcpListener::bind` OS 错误码及启动配置错误，并按 `Health` 状态映射 `publish()` 日志级别（`Down`/`Conflict` 为 `error`、`Degraded` 为 `warning`）。
+  - `tunnel.rs` 捕获 `cloudflared` 退出码与脱敏错误尾行（屏蔽 URL、本机路径与令牌），并将 `edge_ready` 改为 `Host: 127.0.0.1:<port>` 且按 HTTP 响应边界读取；`updater.rs` 统一将 9 处 `"warn"` 改为 `"warning"`，`audit.rs` 消除锁的裸 `.unwrap()` 并在前后端兼容历史 `"warn"` 记录。
+
+### 工程与测试优化
+- **命令待审批队列防洪泛上限加固**（[#7](https://github.com/hangxianli/ShandianLink/pull/7)）：为 `POST /agent/v1/exec` 的待审批队列增设单令牌与全局硬上限，防止失控或循环重试的客户端刷爆桌面审批弹窗与内存，并避免单个令牌挤占其他 Muse 的审批通道。
+  - 在 `core/exec_runtime.rs` 强制执行单令牌最多 8 条（`MAX_PENDING_APPROVALS_PER_TOKEN`）、全局最多 24 条（`MAX_PENDING_APPROVALS`）待审批上限，超限时直接返回 HTTP `429`（`too many pending approvals; wait for approval or expiry`）并补齐单元测试。
+- **补齐 Agent 令牌存储直接单元测试**（[#7](https://github.com/hangxianli/ShandianLink/pull/7)，感谢 [@andyvandaric](https://github.com/andyvandaric)）：为 `core/agent_tokens.rs` 补充哈希存储、认证校验、旧令牌迁移幂等性与存储加载守卫（版本、32 令牌上限、重复 ID、文件大小上限）直接单测覆盖。
+- **新增前端多语词表纯度构建校验**（[#7](https://github.com/hangxianli/ShandianLink/pull/7)，感谢 [@andyvandaric](https://github.com/andyvandaric)）：在 `pnpm build` 前置检查 `messages.ts` 英文/日文/韩文词表是否存在跨语种字符错贴，并接入 CI 单测，避免翻译串表流入发布包。
+  - 合入 `muse-connector/scripts/check-en-purity.mjs` 与 `check-en-purity.test.mjs`，扩展校验 `japanese` 禁含韩文、`korean` 禁含假名及 0 条目解析防呆，并在 `.github/workflows/windows.yml` 运行 `node --test` 用例。
+- **补齐 Tailscale Serve/Funnel 超时与借用映射回归测试**（[#7](https://github.com/hangxianli/ShandianLink/pull/7)，关联 [#24](https://github.com/Aenvo/MuseLink/issues/24)，感谢 [@KammyAugust11](https://github.com/KammyAugust11)）：固化借用映射跳过 HTTPS 预检、空白 `CertDomains` 与剩余超时提示等边界回归覆盖。
+- **清理 GitHub Actions Node.js 20 弃用警告**（[#7](https://github.com/hangxianli/ShandianLink/pull/7)）：将工作流中触发 Node.js 20 弃用告警的官方与 pnpm Actions 升级至原生 Node.js 24 版本。
+  - 同步更新 `.github/workflows/windows.yml` 与 `signpath-test.yml` 至 `actions/checkout@v6`、`actions/setup-node@v6`、`pnpm/action-setup@v6`、`actions/upload-artifact@v7` 与 `actions/download-artifact@v8`。
+
 ## [v0.5.3] - 2026-12-06
 ### 新增功能
 - **后台静默更新检查、两端原生桌面通知与托盘新版本直达入口**（[#6](https://github.com/hangxianli/ShandianLink/pull/6)）：即使主窗口隐藏在系统托盘，ShandianLink 也会在后台定期检查更新；发现新版本时通过 Windows / macOS 系统原生通知进行提醒（单次运行驻留期间不重复刷屏，重启软件或次日开机后仍会再次提醒，可在「设置 → 常规」开关），并在托盘菜单展示「发现新版本 vX.Y.Z」，点击通知或托盘入口即可直接打开「关于 → 更新详情」弹窗。

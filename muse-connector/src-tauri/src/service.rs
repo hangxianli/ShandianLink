@@ -2,9 +2,11 @@
 use crate::core::{
     access::{AccessPolicy, GrantScope, ScopeMode},
     access_runtime::{AccessRuntime, HealthProbeGuard, IndexStatus},
-    agent_tokens::{AgentTokenDraft, AgentTokenUpdate, AgentTokenView, IssuedAgentToken},
+    agent_tokens::{
+        AgentPrincipal, AgentTokenDraft, AgentTokenUpdate, AgentTokenView, IssuedAgentToken,
+    },
     api::{self, ApiOptions, ApiState, BridgePaths},
-    audit::{Audit, AuditEntry, now_iso},
+    audit::{Audit, AuditEntry, RuntimeLogCategory, now_iso},
     config::BridgeConfig,
     exec_runtime::{
         ApprovalActor, ApprovalDecision, ApprovalEvent, ApprovalView, AuditSink, ExecRuntime,
@@ -15,10 +17,14 @@ use crate::core::{
     },
     search::{SearchRequest, SearchResponse},
     token,
+    tunnel_switch::{
+        ConnectionSwitchRuntime, ConnectionSwitchView, ResolvedSwitch, SWITCH_APPLY_DELAY_MS,
+        SwitchAccepted, SwitchPromptEvent, SwitchRequestInput, SwitchStatusView, SwitchSubmitError,
+    },
 };
 use crate::profile::{
     DesktopState, DeviceNameUpdate, Language, ProviderKind, ProviderSettings, RuntimeProfile,
-    valid_device_name,
+    SavedCloudflareSettings, valid_device_name,
 };
 use crate::tunnel::{
     Health, TunnelManager, TunnelObservation, TunnelStatus, observe_tailscale_target,
@@ -72,6 +78,7 @@ pub struct Snapshot {
     pub legacy_api_enabled: bool,
     pub legacy_api_can_enable: bool,
     pub pending_approvals: Vec<ApprovalView>,
+    pub pending_connection_switch: Option<ConnectionSwitchView>,
     pub exec_sessions: Vec<SessionGrantView>,
     pub timed_grants: Vec<TimedGrantView>,
     pub recent_execs: Vec<RecentExecView>,
@@ -116,6 +123,7 @@ pub struct ServiceController {
     access: Arc<AccessRuntime>,
     exec: Arc<ExecRuntime>,
     remote_approval: Arc<RemoteApprovalRuntime>,
+    connection_switch: Arc<ConnectionSwitchRuntime>,
     access_update: Mutex<()>,
     desktop: RwLock<DesktopState>,
     runtime: Mutex<Runtime>,
@@ -125,6 +133,7 @@ pub struct ServiceController {
     fresh_setup: bool,
     setup_error: RwLock<Option<String>>,
     tools: std::sync::Mutex<Option<(Instant, Value)>>,
+    tailscale_preflight: std::sync::Mutex<Option<(Instant, crate::tunnel::TailscalePreflight)>>,
     run_id: String,
     port_override: Option<u16>,
     pub exiting: AtomicBool,
@@ -192,8 +201,19 @@ impl ServiceController {
                 setup_error = Some("无法读取现有目录配置，请检查 config.json 和开放目录。".into());
             }
         }
+        let config_load_err = loaded
+            .as_ref()
+            .err()
+            .filter(|error| !is_missing(error))
+            .map(format_io_error);
+        let token_load_err = loaded_token
+            .as_ref()
+            .err()
+            .filter(|error| !is_missing(error))
+            .map(format_io_error);
         let config = loaded.unwrap_or_else(|_| BridgeConfig {
             port: profile.default_port(),
+            exec_concurrency_limit: crate::core::config::DEFAULT_EXEC_CONCURRENCY_LIMIT,
             read_only: true,
             roots: Default::default(),
         });
@@ -202,6 +222,7 @@ impl ServiceController {
             token: profile.token_path(),
             audit: profile.home.join("audit.log"),
         };
+        let exec_ceiling = config.exec_concurrency_limit();
         let (api, _) = ApiState::new(
             config,
             loaded_token.unwrap_or_else(|_| token::generate()),
@@ -212,7 +233,17 @@ impl ServiceController {
         api.set_legacy_api_enabled(desktop.legacy_api_enabled);
         desktop.exec_enabled &= cfg!(windows);
         desktop.remote_approval_enabled &= cfg!(windows);
+        if desktop.provider.kind == ProviderKind::CloudflareNamed
+            && desktop.saved_cloudflare.is_none()
+            && crate::tunnel::validate_provider(&desktop.provider).is_ok()
+        {
+            desktop.saved_cloudflare = Some(SavedCloudflareSettings {
+                tunnel_id: desktop.provider.tunnel_id.clone(),
+                hostname: desktop.provider.hostname.clone(),
+            });
+        }
         let exec = ExecRuntime::new(&profile.home, desktop.exec_enabled, access.clone());
+        exec.set_exec_concurrency_limit(exec_ceiling);
         exec.attach_audit(Arc::new(ApiAuditSink(api.clone())));
         api.attach_exec(exec.clone());
         let (remote_approval, remote_approval_err) = RemoteApprovalRuntime::open(
@@ -223,8 +254,28 @@ impl ServiceController {
         exec.set_remote_approval_ttl(remote_approval.is_enabled());
         api.attach_remote_approval(remote_approval.clone());
         let logs = Arc::new(Audit::runtime(profile.home.join("server.log")));
+        api.attach_runtime_logs(logs.clone());
+        access.attach_runtime_logs(logs.clone());
+        if let Some(err) = setup_error
+            .as_deref()
+            .filter(|msg| !(fresh_setup && *msg == "请选择开放目录。"))
+        {
+            let mut causes = Vec::new();
+            if let Some(cfg_err) = &config_load_err {
+                causes.push(format!("config={cfg_err}"));
+            }
+            if let Some(tok_err) = &token_load_err {
+                causes.push(format!("token={tok_err}"));
+            }
+            let detail = if causes.is_empty() {
+                format!("启动配置检查失败：{err}")
+            } else {
+                format!("启动配置检查失败：{err}（{}）", causes.join(", "))
+            };
+            logs.runtime_event(RuntimeLogCategory::Service, "error", &detail);
+        }
         if let Some(err) = remote_approval_err {
-            logs.runtime_entry("warning", &err);
+            logs.runtime_event(RuntimeLogCategory::Service, "warning", &err);
         }
         logs.protect_secret(&api.token());
         if let Some(secret) = access.take_migrated_legacy_secret() {
@@ -251,6 +302,7 @@ impl ServiceController {
             access,
             exec,
             remote_approval,
+            connection_switch: ConnectionSwitchRuntime::new(),
             access_update: Mutex::new(()),
             desktop: RwLock::new(desktop),
             runtime: Mutex::new(Runtime {
@@ -267,6 +319,7 @@ impl ServiceController {
             fresh_setup,
             setup_error: RwLock::new(setup_error),
             tools: std::sync::Mutex::new(None),
+            tailscale_preflight: std::sync::Mutex::new(None),
             run_id: format!(
                 "{}-{}",
                 std::process::id(),
@@ -336,6 +389,7 @@ impl ServiceController {
             legacy_api_enabled,
             legacy_api_can_enable,
             pending_approvals: self.exec.pending_approvals(),
+            pending_connection_switch: self.connection_switch.pending_view(),
             exec_sessions: self.exec.active_sessions(),
             timed_grants: self.exec.active_timed_grants(),
             recent_execs: self.exec.recent_executions(),
@@ -432,6 +486,7 @@ impl ServiceController {
         .map_err(|_| "更新 Muse 专用令牌未完成".to_string())??;
         if !enabled {
             self.exec.abort_token(id, "Muse 专用令牌已停用");
+            self.connection_switch.abort_token(id, "token disabled");
         } else {
             self.exec.reconcile_access();
         }
@@ -467,6 +522,7 @@ impl ServiceController {
         .await
         .map_err(|_| "轮换 Muse 专用令牌未完成".to_string())??;
         self.exec.abort_token(id, "Muse 专用令牌已轮换");
+        self.connection_switch.abort_token(id, "token rotated");
         self.reset_agent_public_result();
         self.status.send_modify(|_| {});
         Ok(issued)
@@ -490,6 +546,7 @@ impl ServiceController {
             return Ok(());
         }
         self.exec.abort_token(id, "Muse 专用令牌已撤销");
+        self.connection_switch.abort_token(id, "token revoked");
         self.after_tokens_cleared_if_empty().await?;
         self.status.send_modify(|_| {});
         Ok(())
@@ -507,6 +564,7 @@ impl ServiceController {
         .await
         .map_err(|_| "撤销 Muse 专用令牌未完成".to_string())??;
         self.exec.abort_all("Muse 专用令牌已全部撤销");
+        self.connection_switch.abort_pending("tokens revoked");
         self.after_tokens_cleared_if_empty().await?;
         self.status.send_modify(|_| {});
         Ok(())
@@ -639,6 +697,9 @@ impl ServiceController {
         {
             return Err("文件权限已变更，请检查后重新保存。".into());
         }
+        for root in policy.roots.values_mut() {
+            *root = crate::core::config::normalize_host_home_prefix(root.clone());
+        }
         self.access.validate(&policy)?;
         if !edit.is_some_and(|edit| edit.enable_all_operations)
             && let Some(saved) = saved.as_ref().filter(|saved| saved.mode != policy.mode)
@@ -672,6 +733,7 @@ impl ServiceController {
         {
             self.configure(BridgeConfig {
                 port: self.api.config_snapshot().port,
+                exec_concurrency_limit: self.api.config_snapshot().exec_concurrency_limit,
                 roots: policy.roots.clone(),
                 read_only: true,
             })
@@ -713,9 +775,20 @@ impl ServiceController {
     }
     pub async fn clear_search_index(&self) -> Result<(), String> {
         let access = self.access.clone();
-        tokio::task::spawn_blocking(move || access.clear_index())
+        let res = tokio::task::spawn_blocking(move || access.clear_index())
             .await
-            .map_err(|_| "清理索引任务中断".to_string())?
+            .map_err(|_| "清理索引任务中断".to_string())?;
+        match &res {
+            Ok(()) => self
+                .logs
+                .runtime_event(RuntimeLogCategory::Index, "info", "搜索索引已清除"),
+            Err(err) => self.logs.runtime_event(
+                RuntimeLogCategory::Index,
+                "warning",
+                &format!("搜索索引清除失败：{err}"),
+            ),
+        }
+        res
     }
 
     pub fn index_folder_path(&self) -> std::path::PathBuf {
@@ -727,22 +800,74 @@ impl ServiceController {
         }
     }
 
+    fn effective_cloudflare_settings(
+        &self,
+        desktop: &DesktopState,
+    ) -> Option<SavedCloudflareSettings> {
+        let candidate = if desktop.provider.kind == ProviderKind::CloudflareNamed {
+            Some(SavedCloudflareSettings {
+                tunnel_id: desktop.provider.tunnel_id.trim().to_owned(),
+                hostname: desktop.provider.hostname.trim().to_owned(),
+            })
+        } else {
+            desktop
+                .saved_cloudflare
+                .as_ref()
+                .map(|cf| SavedCloudflareSettings {
+                    tunnel_id: cf.tunnel_id.trim().to_owned(),
+                    hostname: cf.hostname.trim().to_owned(),
+                })
+        }?;
+        let probe = ProviderSettings {
+            kind: ProviderKind::CloudflareNamed,
+            tunnel_id: candidate.tunnel_id.clone(),
+            hostname: candidate.hostname.clone(),
+            https_port: 443,
+        };
+        crate::tunnel::validate_provider(&probe).ok()?;
+        Some(candidate)
+    }
+
+    fn connection_cli_readiness(&self, desktop: &DesktopState) -> (bool, bool, bool) {
+        let tools = self.tool_status();
+        let simulated = self.profile.is_development();
+        let tailscale_cli_ready = simulated || tools["tailscale"].as_bool().unwrap_or(false);
+        let cloudflared_cli_ready = simulated || tools["cloudflared"].as_bool().unwrap_or(false);
+        let cloudflare_configured =
+            cloudflared_cli_ready && self.effective_cloudflare_settings(desktop).is_some();
+        (
+            tailscale_cli_ready,
+            cloudflared_cli_ready,
+            cloudflare_configured,
+        )
+    }
+
     pub(crate) fn agent_connection_posture(&self) -> Value {
         let desktop = self.desktop_state();
         let status = self.status();
         let remote = self.remote_approval.snapshot();
+        let (tailscale_cli_ready, cloudflared_cli_ready, cloudflare_configured) =
+            self.connection_cli_readiness(&desktop);
         let (provider, exposure, tailnet_only, https_port) = match desktop.provider.kind {
             ProviderKind::Tailscale => (
                 "tailscale_funnel",
                 "public",
                 false,
-                Some(desktop.provider.effective_https_port()),
+                Some(
+                    status
+                        .effective_https_port
+                        .unwrap_or_else(|| desktop.provider.effective_https_port()),
+                ),
             ),
             ProviderKind::TailscaleServe => (
                 "tailscale_serve",
                 "tailnet",
                 true,
-                Some(desktop.provider.effective_https_port()),
+                Some(
+                    status
+                        .effective_https_port
+                        .unwrap_or_else(|| desktop.provider.effective_https_port()),
+                ),
             ),
             ProviderKind::CloudflareNamed => ("cloudflare_named", "public", false, None),
         };
@@ -754,12 +879,159 @@ impl ServiceController {
             "https_port": https_port,
             "tunnel_enabled": desktop.desired_enabled && status.funnel_up,
             "desired_enabled": desktop.desired_enabled,
+            "tailscale_cli_ready": tailscale_cli_ready,
+            "cloudflared_cli_ready": cloudflared_cli_ready,
+            "cloudflare_configured": cloudflare_configured,
+            "pending_switch": self.connection_switch.pending_posture_summary(),
             "remote_approval": {
                 "enabled": remote.enabled,
                 "mode": remote.mode,
                 "pin_configured": remote.has_pin,
             }
         })
+    }
+
+    pub(crate) fn submit_connection_switch(
+        &self,
+        principal: &AgentPrincipal,
+        input: SwitchRequestInput,
+    ) -> Result<SwitchAccepted, SwitchSubmitError> {
+        let desktop = self.desktop_state();
+        let (tailscale_cli_ready, cloudflared_cli_ready, _) =
+            self.connection_cli_readiness(&desktop);
+        let saved_cf = self.effective_cloudflare_settings(&desktop);
+        let accepted = self.connection_switch.submit(
+            principal,
+            input,
+            &desktop.provider,
+            saved_cf.as_ref(),
+            tailscale_cli_ready,
+            cloudflared_cli_ready,
+        )?;
+        self.status.send_modify(|_| {});
+        Ok(accepted)
+    }
+
+    pub(crate) fn get_connection_switch_status(
+        &self,
+        token_id: &str,
+        id: &str,
+    ) -> Option<SwitchStatusView> {
+        self.connection_switch.get_status_for(token_id, id)
+    }
+
+    pub fn resolve_connection_switch(
+        self: &Arc<Self>,
+        id: &str,
+        approve: bool,
+    ) -> Result<bool, String> {
+        let Some(resolved) = self.connection_switch.begin_resolve(id, approve) else {
+            self.status.send_modify(|_| {});
+            return Ok(false);
+        };
+        match resolved {
+            ResolvedSwitch::Denied(view) => {
+                self.api.audit().record(&AuditEntry {
+                    ts: now_iso(),
+                    client: "desktop".into(),
+                    method: "POST".into(),
+                    endpoint: Some("/agent/v1/connection/switch-request".into()),
+                    authed: true,
+                    root: None,
+                    path: Some(format!(
+                        "denied: {} -> {}",
+                        view.from_provider, view.to_provider
+                    )),
+                    code: 403,
+                    bytes: None,
+                    search_backend: None,
+                    search_ms: None,
+                    token_id: Some(view.token_id),
+                    token_name: Some(crate::core::agent_tokens::format_token_label(
+                        view.muse_name.as_deref(),
+                        &view.token_note,
+                        &view.token_hint,
+                    )),
+                    actor: Some("desktop:local".into()),
+                    error: Some("switch_denied".into()),
+                });
+                self.logs.runtime_event(
+                    RuntimeLogCategory::Tunnel,
+                    "info",
+                    &format!(
+                        "本机已拒绝通道切换请求（{} → {}）",
+                        view.from_provider, view.to_provider
+                    ),
+                );
+                self.status.send_modify(|_| {});
+            }
+            ResolvedSwitch::Approved { view, target } => {
+                let req_id = view.id.clone();
+                let from_provider = view.from_provider;
+                let to_provider = view.to_provider;
+                let token_id = view.token_id.clone();
+                let token_label = crate::core::agent_tokens::format_token_label(
+                    view.muse_name.as_deref(),
+                    &view.token_note,
+                    &view.token_hint,
+                );
+                self.api.audit().record(&AuditEntry {
+                    ts: now_iso(),
+                    client: "desktop".into(),
+                    method: "POST".into(),
+                    endpoint: Some("/agent/v1/connection/switch-request".into()),
+                    authed: true,
+                    root: None,
+                    path: Some(format!("approved: {from_provider} -> {to_provider}")),
+                    code: 200,
+                    bytes: None,
+                    search_backend: None,
+                    search_ms: None,
+                    token_id: Some(token_id),
+                    token_name: Some(token_label),
+                    actor: Some("desktop:local".into()),
+                    error: None,
+                });
+                self.logs.runtime_event(
+                    RuntimeLogCategory::Tunnel,
+                    "info",
+                    &format!("本机已确认通道切换（{from_provider} → {to_provider}），即将应用"),
+                );
+                self.status.send_modify(|_| {});
+
+                let controller = Arc::clone(self);
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(SWITCH_APPLY_DELAY_MS)).await;
+                    let result = controller.set_provider(target, true).await;
+                    match &result {
+                        Ok(()) => controller.logs.runtime_event(
+                            RuntimeLogCategory::Tunnel,
+                            "info",
+                            &format!("受控通道切换已完成（{from_provider} → {to_provider}）"),
+                        ),
+                        Err(err) => controller.logs.runtime_event(
+                            RuntimeLogCategory::Tunnel,
+                            "warning",
+                            &format!("受控通道切换失败（{from_provider} → {to_provider}）：{err}"),
+                        ),
+                    }
+                    controller.connection_switch.finish_apply(&req_id, result);
+                    controller.status.send_modify(|_| {});
+                });
+            }
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn attach_switch_notifier(
+        &self,
+        notifier: Arc<dyn Fn(SwitchPromptEvent) + Send + Sync>,
+    ) {
+        self.connection_switch.attach_notifier(notifier);
+    }
+
+    pub(crate) fn has_pending_connection_switch(&self) -> bool {
+        self.connection_switch.has_pending()
     }
 
     pub async fn clear_logs(&self) -> Result<(), String> {
@@ -777,9 +1049,19 @@ impl ServiceController {
 
     pub async fn rebuild_search_index(&self) -> Result<(), String> {
         let access = self.access.clone();
-        tokio::task::spawn_blocking(move || access.resume_index())
+        let res = tokio::task::spawn_blocking(move || access.resume_index())
             .await
-            .map_err(|_| "重新建库任务中断".to_string())??;
+            .map_err(|_| "重新建库任务中断".to_string())?;
+        if let Err(err) = &res {
+            self.logs.runtime_event(
+                RuntimeLogCategory::Index,
+                "warning",
+                &format!("搜索索引重建失败：{err}"),
+            );
+            return Err(err.clone());
+        }
+        self.logs
+            .runtime_event(RuntimeLogCategory::Index, "info", "已启动搜索索引重建");
         self.prewarm_file_search();
         Ok(())
     }
@@ -788,6 +1070,30 @@ impl ServiceController {
     }
     pub(crate) fn invalidate_tool_status(&self) {
         *self.tools.lock().unwrap() = None;
+        *self.tailscale_preflight.lock().unwrap() = None;
+    }
+    pub async fn tailscale_preflight(
+        &self,
+        force: bool,
+    ) -> Option<crate::tunnel::TailscalePreflight> {
+        if self.profile.is_development() {
+            return None;
+        }
+        if force {
+            self.invalidate_tool_status();
+        } else if let Some((checked, cached)) = self.tailscale_preflight.lock().unwrap().clone() {
+            let ttl = if cached.state == crate::tunnel::TailscalePreflightState::Ready {
+                Duration::from_secs(30)
+            } else {
+                Duration::from_secs(10)
+            };
+            if checked.elapsed() < ttl {
+                return Some(cached);
+            }
+        }
+        let result = crate::tunnel::probe_tailscale_preflight().await;
+        *self.tailscale_preflight.lock().unwrap() = Some((Instant::now(), result.clone()));
+        Some(result)
     }
     fn tool_status(&self) -> Value {
         let mut tools = self.tools.lock().unwrap();
@@ -837,6 +1143,8 @@ impl ServiceController {
             api_port: port,
             public_verified: None,
             agent_public_verified: None,
+            effective_https_port: observation.effective_https_port,
+            relocated_from: observation.relocated_from,
         };
         let mut log_note = None;
         self.status.send_modify(|previous| {
@@ -848,6 +1156,8 @@ impl ServiceController {
                 && previous.api_port == next.api_port
                 && previous.health == next.health
                 && previous.enabled == next.enabled
+                && previous.effective_https_port == next.effective_https_port
+                && previous.relocated_from == next.relocated_from
             {
                 next.public_verified = previous.public_verified;
                 next.agent_public_verified = previous.agent_public_verified;
@@ -857,12 +1167,18 @@ impl ServiceController {
                 }
             }
             if previous.health != next.health || previous.note != next.note {
-                log_note = Some(next.note.clone());
+                let level = match next.health {
+                    Health::Down | Health::Conflict => "error",
+                    Health::Degraded => "warning",
+                    _ => "info",
+                };
+                log_note = Some((level, next.note.clone()));
             }
             *previous = next;
         });
-        if let Some(note) = log_note {
-            self.logs.runtime_entry("info", &note);
+        if let Some((level, note)) = log_note {
+            self.logs
+                .runtime_event(RuntimeLogCategory::Tunnel, level, &note);
         }
     }
     pub fn spawn_supervisor(self: &Arc<Self>) {
@@ -884,19 +1200,24 @@ impl ServiceController {
     }
     /// 归属探针与当前启用的表面对齐：有 Agent 令牌时探 /agent/v1/health，
     /// 否则仅当旧版 /api 已开启时探 /api/health?compact=1。
-    async fn probe_owned(&self, port: u16) -> bool {
+    async fn probe_owned(&self, port: u16) -> Result<(), String> {
         if self.access.agent_enabled() {
             let (probe_secret, _guard) = self.access.begin_health_probe();
-            probe_owned_agent_api(port, &probe_secret).await
+            probe_owned_agent_api_detail(port, &probe_secret).await
         } else if self.api.legacy_api_enabled() {
-            probe_owned_api(port, &self.api.token()).await
+            probe_owned_api_detail(port, &self.api.token()).await
         } else {
-            false
+            Err("no local API surface enabled (agent=false, legacy=false)".into())
         }
     }
     async fn supervise(&self) {
         self.supervise_with(|port, kind, https_port| async move {
-            if !self.probe_owned(port).await {
+            if let Err(reason) = self.probe_owned(port).await {
+                self.logs.runtime_event(
+                    RuntimeLogCategory::Health,
+                    "warning",
+                    &format!("内置 API 巡检健康检查失败（127.0.0.1:{port}）：{reason}"),
+                );
                 return None;
             }
             Some(if self.profile.is_development() {
@@ -921,7 +1242,8 @@ impl ServiceController {
                 if runtime.tunnel.is_owned()
                     && let Err(error) = self.stop_locked(&mut runtime).await
                 {
-                    self.logs.runtime_entry("error", &error);
+                    self.logs
+                        .runtime_event(RuntimeLogCategory::Tunnel, "error", &error);
                 }
                 return;
             }
@@ -972,7 +1294,7 @@ impl ServiceController {
                     .as_ref()
                     .is_some_and(|task| !task.is_finished()) =>
             {
-                self.reconcile_tunnel(&mut runtime, observed).await
+                self.reconcile_tunnel(&mut runtime, observed, false).await
             }
             _ => self.start_locked(&mut runtime).await,
         };
@@ -981,19 +1303,38 @@ impl ServiceController {
     fn record_retry(&self, runtime: &mut Runtime, result: Result<(), String>) {
         if let Err(error) = result {
             runtime.retries = runtime.retries.saturating_add(1);
-            self.logs.runtime_entry("error", &error);
+            self.logs
+                .runtime_event(RuntimeLogCategory::Tunnel, "error", &error);
         }
     }
     async fn start_locked(&self, runtime: &mut Runtime) -> Result<(), String> {
+        self.start_locked_pinned(runtime, false).await
+    }
+    async fn start_locked_pinned(
+        &self,
+        runtime: &mut Runtime,
+        pin_https_port: bool,
+    ) -> Result<(), String> {
         runtime.generation = runtime.generation.wrapping_add(1);
         if !self.connection_configured() {
             return Err("请先保存文件授权并启用 Muse 文件工具".into());
         }
-        if runtime.api_task.as_ref().is_some_and(|t| t.is_finished()) {
-            runtime.api_task.take();
+        if runtime.api_task.as_ref().is_some_and(|t| t.is_finished())
+            && let Some(task) = runtime.api_task.take()
+        {
             runtime.shutdown.take();
-            self.logs
-                .runtime_entry("warning", "内置 API 任务已退出，正在恢复");
+            let exit_reason = match task.await {
+                Ok(Ok(())) => "unexpected clean exit".to_string(),
+                Ok(Err(err)) => format!("io error {}", format_io_error(&err)),
+                Err(join_err) if join_err.is_panic() => "task panicked".to_string(),
+                Err(join_err) if join_err.is_cancelled() => "task cancelled".to_string(),
+                Err(_) => "task join failed".to_string(),
+            };
+            self.logs.runtime_event(
+                RuntimeLogCategory::Service,
+                "warning",
+                &format!("内置 API 任务已退出（{exit_reason}），正在恢复"),
+            );
         }
         if runtime.api_task.is_none() {
             let config = self.api.config_snapshot();
@@ -1014,6 +1355,14 @@ impl ServiceController {
             let listener = match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
                 Ok(listener) => listener,
                 Err(e) => {
+                    self.logs.runtime_event(
+                        RuntimeLogCategory::Service,
+                        "error",
+                        &format!(
+                            "内置 API 监听绑定失败（127.0.0.1:{port}）：{}",
+                            format_io_error(&e)
+                        ),
+                    );
                     let message = if e.kind() == std::io::ErrorKind::AddrInUse {
                         format!("端口 {port} 被其他进程占用；本应用未取得服务归属")
                     } else {
@@ -1041,7 +1390,15 @@ impl ServiceController {
             }));
             runtime.shutdown = Some(tx);
         }
-        if !self.probe_owned(runtime.actual_port).await {
+        if let Err(reason) = self.probe_owned(runtime.actual_port).await {
+            self.logs.runtime_event(
+                RuntimeLogCategory::Health,
+                "error",
+                &format!(
+                    "内置 API 鉴权健康检查失败（127.0.0.1:{}）：{reason}",
+                    runtime.actual_port
+                ),
+            );
             self.stop_api(runtime).await;
             self.publish(
                 Health::Down,
@@ -1053,12 +1410,14 @@ impl ServiceController {
             return Err("内置 API 健康检查失败".into());
         }
         let observed = runtime.tunnel.observe().await;
-        self.reconcile_tunnel(runtime, observed).await
+        self.reconcile_tunnel(runtime, observed, pin_https_port)
+            .await
     }
     async fn reconcile_tunnel(
         &self,
         runtime: &mut Runtime,
         observed: Result<TunnelObservation, String>,
+        pin_https_port: bool,
     ) -> Result<(), String> {
         let provider = self.desktop_state().provider;
         if provider.kind == ProviderKind::CloudflareNamed
@@ -1066,9 +1425,18 @@ impl ServiceController {
             && let Ok(observation) = &observed
             && !observation.configured
         {
-            self.logs.runtime_entry("warning", &observation.note);
+            self.logs
+                .runtime_event(RuntimeLogCategory::Tunnel, "warning", &observation.note);
             if let Some(diagnostic) = &observation.cloudflare_diagnostic {
-                self.logs.runtime_entry("warning", diagnostic.message);
+                self.logs
+                    .runtime_event(RuntimeLogCategory::Tunnel, "warning", diagnostic.message);
+            }
+            if let Some(detail) = &observation.exit_detail {
+                self.logs.runtime_event(
+                    RuntimeLogCategory::Tunnel,
+                    "warning",
+                    &format!("cloudflared 退出诊断：{detail}"),
+                );
             }
         }
         let observed = match observed {
@@ -1081,10 +1449,16 @@ impl ServiceController {
                 Ok(o)
             }
             Err(error) if runtime.tunnel.is_borrowed() => Err(error),
-            _ => runtime.tunnel.start(&provider, runtime.actual_port).await,
+            _ => {
+                runtime
+                    .tunnel
+                    .start(&provider, runtime.actual_port, pin_https_port)
+                    .await
+            }
         };
         match observed {
-            Ok(observation) => {
+            Ok(mut observation) => {
+                runtime.tunnel.apply_relocation_metadata(&mut observation);
                 let health = if observation.configured && observation.online {
                     Health::Up
                 } else {
@@ -1237,12 +1611,14 @@ impl ServiceController {
         if runtime.api_task.is_some() {
             self.stop_locked(&mut runtime).await?;
         }
+        let next_exec_limit = config.exec_concurrency_limit();
         if let Err(e) = self.api.update_config(config) {
             if resume {
                 let _ = self.start_locked(&mut runtime).await;
             }
             return Err(e);
         }
+        self.exec.set_exec_concurrency_limit(next_exec_limit);
         self.legacy_config_loaded.store(true, Ordering::Relaxed);
         if !self.initialized.load(Ordering::Relaxed) {
             if !self.profile.token_path().exists() {
@@ -1257,7 +1633,9 @@ impl ServiceController {
         }
         if resume && let Err(e) = self.start_locked(&mut runtime).await {
             let _ = self.stop_locked(&mut runtime).await;
+            let old_exec_limit = old.exec_concurrency_limit();
             if self.api.update_config(old).is_ok() {
+                self.exec.set_exec_concurrency_limit(old_exec_limit);
                 let _ = self.start_locked(&mut runtime).await;
             }
             return Err(format!("新配置未能启用，已尝试恢复旧配置：{e}"));
@@ -1266,7 +1644,11 @@ impl ServiceController {
             .runtime_entry("info", "文件配置已保存；开放目录未被删除");
         Ok(())
     }
-    pub async fn set_provider(&self, provider: ProviderSettings) -> Result<(), String> {
+    pub async fn set_provider(
+        &self,
+        provider: ProviderSettings,
+        pin_https_port: bool,
+    ) -> Result<(), String> {
         crate::tunnel::validate_provider(&provider)?;
         let mut runtime = self.runtime.lock().await;
         let previous = self.desktop.read().unwrap().clone();
@@ -1277,6 +1659,12 @@ impl ServiceController {
             self.stop_locked(&mut runtime).await?;
         }
         if let Err(e) = self.update_desktop(|state| {
+            if provider.kind == ProviderKind::CloudflareNamed {
+                state.saved_cloudflare = Some(SavedCloudflareSettings {
+                    tunnel_id: provider.tunnel_id.clone(),
+                    hostname: provider.hostname.clone(),
+                });
+            }
             state.provider = provider;
             Ok(true)
         }) {
@@ -1286,7 +1674,7 @@ impl ServiceController {
             return Err(e);
         }
         if previous.desired_enabled
-            && let Err(e) = self.start_locked(&mut runtime).await
+            && let Err(e) = self.start_locked_pinned(&mut runtime, pin_https_port).await
         {
             let _ = self.stop_locked(&mut runtime).await;
             self.update_desktop(|state| {
@@ -1438,6 +1826,7 @@ impl ServiceController {
                 };
                 let mut config = BridgeConfig {
                     port: self.api.config_snapshot().port,
+                    exec_concurrency_limit: self.api.config_snapshot().exec_concurrency_limit,
                     roots: policy.roots.clone(),
                     read_only: true,
                 };
@@ -1711,6 +2100,8 @@ impl ServiceController {
         if let Some(label) = changed {
             self.exec
                 .abort_token(token_id, "Muse 专用令牌已被远程审批台紧急停用");
+            self.connection_switch
+                .abort_token(token_id, "token disabled");
             self.logs.runtime_entry(
                 "warning",
                 &format!("远程审批台（{actor}）已紧急停用 Muse 令牌：{label}"),
@@ -1723,6 +2114,8 @@ impl ServiceController {
     }
 
     pub async fn shutdown(&self) {
+        self.connection_switch
+            .abort_pending("service shutting down");
         {
             let mut runtime = self.runtime.lock().await;
             let _ = self.stop_locked(&mut runtime).await;
@@ -1741,6 +2134,7 @@ impl ServiceController {
         tauri::async_runtime::spawn_blocking(move || access.prewarm_search());
     }
     pub async fn suspend_for_update(&self) -> Result<(), String> {
+        self.connection_switch.abort_pending("suspended for update");
         {
             let mut runtime = self.runtime.lock().await;
             self.maintenance.store(true, Ordering::Relaxed);
@@ -1789,6 +2183,7 @@ impl ServiceController {
         token_version: Option<&str>,
         policy: &AccessPolicy,
         success: bool,
+        failure_detail: Option<&str>,
     ) -> Result<(), String> {
         let _update = self.access_update.lock().await;
         if self.access.policy().as_ref() != Some(policy)
@@ -1800,7 +2195,20 @@ impl ServiceController {
         self.record_public_result(expected, |status| {
             status.agent_probe_at = Some(now_iso());
             status.agent_public_verified = Some(success);
-        })
+        })?;
+        let message = if success {
+            "入口健康检查已通过".to_string()
+        } else if let Some(detail) = failure_detail.filter(|s| !s.is_empty()) {
+            format!("入口健康检查未通过（{detail}）")
+        } else {
+            "入口健康检查未通过".to_string()
+        };
+        self.logs.runtime_event(
+            RuntimeLogCategory::Health,
+            if success { "info" } else { "warning" },
+            &message,
+        );
+        Ok(())
     }
 
     fn record_public_result(
@@ -1849,42 +2257,249 @@ fn initialization_files_absent(profile: &RuntimeProfile) -> bool {
         .all(|path| matches!(path.try_exists(), Ok(false)))
 }
 
-async fn probe_owned_api(port: u16, token: &str) -> bool {
-    tokio::time::timeout(Duration::from_secs(3),async{
-        let mut connection=tokio::net::TcpStream::connect(("127.0.0.1",port)).await?;
-        connection.write_all(format!("GET /api/health?compact=1 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n").as_bytes()).await?;
-        let mut bytes=Vec::new();connection.take(16384).read_to_end(&mut bytes).await?;
-        let response=String::from_utf8_lossy(&bytes);
-        let body=response.split_once("\r\n\r\n").map(|(_,b)|b).unwrap_or("");
-        let valid=serde_json::from_str::<Value>(body).ok().is_some_and(|v|v["ok"]==true&&v["version"]=="0.3");
-        Ok::<bool,std::io::Error>(response.starts_with("HTTP/1.1 200")&&valid)
-    }).await.ok().and_then(Result::ok).unwrap_or(false)
+const LOCAL_API_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const LOCAL_API_PROBE_MAX_BYTES: usize = 16384;
+
+fn find_header_end(bytes: &[u8]) -> Option<usize> {
+    bytes
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|pos| pos + 4)
 }
 
-async fn probe_owned_agent_api(port: u16, token: &str) -> bool {
-    tokio::time::timeout(Duration::from_secs(3), async {
-        let mut connection = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
-        connection
-            .write_all(
-                format!(
-                    "GET /agent/v1/health HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
-                )
-                .as_bytes(),
-            )
-            .await?;
-        let mut bytes = Vec::new();
-        connection.take(16384).read_to_end(&mut bytes).await?;
-        let response = String::from_utf8_lossy(&bytes);
-        let body = response.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
-        let valid = serde_json::from_str::<Value>(body)
-            .ok()
-            .is_some_and(|v| api::matches_agent_health(&v));
-        Ok::<bool, std::io::Error>(response.starts_with("HTTP/1.1 200") && valid)
+fn parse_content_length(header_text: &str) -> Option<usize> {
+    header_text.lines().skip(1).find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("content-length")
+            .then(|| value.trim().parse::<usize>().ok())
+            .flatten()
     })
+}
+
+fn is_chunked_transfer(header_text: &str) -> bool {
+    header_text.lines().skip(1).any(|line| {
+        let Some((name, value)) = line.split_once(':') else {
+            return false;
+        };
+        name.trim().eq_ignore_ascii_case("transfer-encoding")
+            && value.to_ascii_lowercase().contains("chunked")
+    })
+}
+
+fn decode_chunked_body(mut raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let line_end = raw.windows(2).position(|w| w == b"\r\n")?;
+        let size_str = std::str::from_utf8(&raw[..line_end]).ok()?;
+        let size_hex = size_str.split(';').next()?.trim();
+        let size = usize::from_str_radix(size_hex, 16).ok()?;
+        raw = &raw[line_end + 2..];
+        if size == 0 {
+            return Some(out);
+        }
+        if raw.len() < size + 2 || &raw[size..size + 2] != b"\r\n" {
+            return None;
+        }
+        out.extend_from_slice(&raw[..size]);
+        raw = &raw[size + 2..];
+    }
+}
+
+fn sanitize_probe_status_line(bytes: &[u8]) -> String {
+    let first_line = bytes
+        .split(|&b| b == b'\r' || b == b'\n')
+        .next()
+        .unwrap_or(&[]);
+    let cleaned: String = String::from_utf8_lossy(first_line)
+        .chars()
+        .filter(|ch| ch.is_ascii_graphic() || *ch == ' ')
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        "<empty>".into()
+    } else {
+        cleaned
+    }
+}
+
+fn format_io_error(err: &std::io::Error) -> String {
+    match err.raw_os_error() {
+        Some(code) => format!("{:?} (os={code})", err.kind()),
+        None => format!("{:?}", err.kind()),
+    }
+}
+
+async fn probe_local_http_health<F>(
+    port: u16,
+    path: &str,
+    token: &str,
+    timeout: Duration,
+    validator: F,
+) -> Result<(), String>
+where
+    F: Fn(&Value) -> bool,
+{
+    let mut stage = "connect";
+    let mut bytes: Vec<u8> = Vec::with_capacity(512);
+    let io_result: Result<Result<(), String>, _> = tokio::time::timeout(timeout, async {
+        let mut connection = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .map_err(|e| format!("stage=connect error={}", format_io_error(&e)))?;
+        stage = "write";
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        );
+        connection
+            .write_all(request.as_bytes())
+            .await
+            .map_err(|e| format!("stage=write error={}", format_io_error(&e)))?;
+        connection
+            .flush()
+            .await
+            .map_err(|e| format!("stage=write error={}", format_io_error(&e)))?;
+
+        stage = "read";
+        let mut chunk = [0u8; 2048];
+        let mut header_end: Option<usize> = None;
+        let mut expected_total: Option<usize> = None;
+        let mut chunked = false;
+
+        while bytes.len() < LOCAL_API_PROBE_MAX_BYTES {
+            let remaining = LOCAL_API_PROBE_MAX_BYTES - bytes.len();
+            let to_read = remaining.min(chunk.len());
+            let n = connection
+                .read(&mut chunk[..to_read])
+                .await
+                .map_err(|e| {
+                    format!(
+                        "stage=read received={}B error={}",
+                        bytes.len(),
+                        format_io_error(&e)
+                    )
+                })?;
+            if n == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..n]);
+            if header_end.is_none()
+                && let Some(end) = find_header_end(&bytes)
+            {
+                header_end = Some(end);
+                let header_text = String::from_utf8_lossy(&bytes[..end]);
+                chunked = is_chunked_transfer(&header_text);
+                if let Some(len) = parse_content_length(&header_text) {
+                    expected_total = end.checked_add(len);
+                }
+            }
+            if let Some(total) = expected_total
+                && bytes.len() >= total
+            {
+                break;
+            }
+            if chunked
+                && let Some(end) = header_end
+                && decode_chunked_body(&bytes[end..]).is_some()
+            {
+                break;
+            }
+        }
+        Ok(())
+    })
+    .await;
+
+    match io_result {
+        Err(_) => {
+            let status_hint = if bytes.is_empty() {
+                String::new()
+            } else {
+                format!(", status=\"{}\"", sanitize_probe_status_line(&bytes))
+            };
+            return Err(format!(
+                "timeout after {}ms at stage={stage} (path={path}, received={}B{status_hint})",
+                timeout.as_millis(),
+                bytes.len()
+            ));
+        }
+        Ok(Err(detail)) => {
+            return Err(format!("{detail} (path={path})"));
+        }
+        Ok(Ok(())) => {}
+    }
+
+    let Some(end) = find_header_end(&bytes) else {
+        return Err(format!(
+            "stage=status incomplete HTTP response (path={path}, received={}B, status=\"{}\")",
+            bytes.len(),
+            sanitize_probe_status_line(&bytes)
+        ));
+    };
+    let header_text = String::from_utf8_lossy(&bytes[..end]);
+    let status_line = sanitize_probe_status_line(&bytes[..end]);
+    if !status_line.starts_with("HTTP/1.1 200") && !status_line.starts_with("HTTP/1.0 200") {
+        return Err(format!(
+            "stage=status unexpected HTTP status \"{status_line}\" (path={path})"
+        ));
+    }
+    let raw_body = &bytes[end..];
+    let body_slice: std::borrow::Cow<'_, [u8]> = if is_chunked_transfer(&header_text) {
+        match decode_chunked_body(raw_body) {
+            Some(decoded) => std::borrow::Cow::Owned(decoded),
+            None => {
+                return Err(format!(
+                    "stage=body incomplete chunked payload ({}B, path={path})",
+                    raw_body.len()
+                ));
+            }
+        }
+    } else if let Some(len) = parse_content_length(&header_text) {
+        if raw_body.len() < len {
+            return Err(format!(
+                "stage=body truncated payload (got {}B, expected {len}B, path={path})",
+                raw_body.len()
+            ));
+        }
+        std::borrow::Cow::Borrowed(&raw_body[..len])
+    } else {
+        std::borrow::Cow::Borrowed(raw_body)
+    };
+    let valid = serde_json::from_slice::<Value>(&body_slice)
+        .ok()
+        .is_some_and(|v| validator(&v));
+    if !valid {
+        return Err(format!(
+            "stage=body invalid health payload ({}B, path={path})",
+            body_slice.len()
+        ));
+    }
+    Ok(())
+}
+
+async fn probe_owned_api_detail(port: u16, token: &str) -> Result<(), String> {
+    probe_local_http_health(
+        port,
+        "/api/health?compact=1",
+        token,
+        LOCAL_API_PROBE_TIMEOUT,
+        |v| v["ok"] == true && v["version"] == "0.3",
+    )
     .await
-    .ok()
-    .and_then(Result::ok)
-    .unwrap_or(false)
+}
+
+#[cfg(test)]
+async fn probe_owned_api(port: u16, token: &str) -> bool {
+    probe_owned_api_detail(port, token).await.is_ok()
+}
+
+async fn probe_owned_agent_api_detail(port: u16, token: &str) -> Result<(), String> {
+    probe_local_http_health(
+        port,
+        "/agent/v1/health",
+        token,
+        LOCAL_API_PROBE_TIMEOUT,
+        api::matches_agent_health,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -2699,6 +3314,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn supervisor_tick_preserves_relocation_metadata() {
+        use crate::profile::ProviderKind;
+
+        // Aenvo R2 finding 1: a supervisor tick must not reset the
+        // relocation fields the manager's observe() published at startup.
+        let profile = profile();
+        let home = profile.home.clone();
+        let controller = ServiceController::open_inner(profile, Some(0));
+        controller
+            .set_provider(
+                ProviderSettings {
+                    kind: ProviderKind::Tailscale,
+                    https_port: 10000,
+                    ..Default::default()
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        controller.toggle(true).await.unwrap();
+        {
+            let mut runtime = controller.runtime.lock().await;
+            runtime.tunnel.set_relocation_for_test(443, 10000);
+        }
+        // The standalone supervisor probe returns both relocation fields
+        // as None, exactly like observe_tailscale_target does.
+        controller
+            .supervise_with(|_, _, _| async {
+                Some(Ok(TunnelObservation {
+                    cloudflare_diagnostic: None,
+                    configured: true,
+                    online: true,
+                    url: Some("https://test.ts.net".into()),
+                    note: "configured".into(),
+                    effective_https_port: None,
+                    relocated_from: None,
+                    exit_detail: None,
+                }))
+            })
+            .await;
+        let status = controller.status();
+        assert_eq!(status.effective_https_port, Some(10000));
+        assert_eq!(status.relocated_from, Some(443));
+        assert_eq!(status.health, Health::Up);
+        controller.shutdown().await;
+        drop(controller);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
     async fn slow_observation_does_not_delay_controls_or_restore_old_state() {
         use crate::profile::ProviderKind;
 
@@ -2708,7 +3373,7 @@ mod tests {
 
         for action in ["pause", "switch", "exit"] {
             controller
-                .set_provider(ProviderSettings::default())
+                .set_provider(ProviderSettings::default(), false)
                 .await
                 .unwrap();
             controller.toggle(true).await.unwrap();
@@ -2738,12 +3403,15 @@ mod tests {
                     }
                     "switch" => {
                         controller
-                            .set_provider(ProviderSettings {
-                                kind: ProviderKind::CloudflareNamed,
-                                tunnel_id: "test-tunnel".into(),
-                                hostname: "muse.example.com".into(),
-                                ..ProviderSettings::default()
-                            })
+                            .set_provider(
+                                ProviderSettings {
+                                    kind: ProviderKind::CloudflareNamed,
+                                    tunnel_id: "test-tunnel".into(),
+                                    hostname: "muse.example.com".into(),
+                                    ..ProviderSettings::default()
+                                },
+                                false,
+                            )
                             .await
                             .unwrap();
                     }
@@ -2782,6 +3450,9 @@ mod tests {
             online: true,
             url: Some("https://test.ts.net".into()),
             note: "configured".into(),
+            effective_https_port: None,
+            relocated_from: None,
+            exit_detail: None,
         };
         controller.publish(
             Health::Up,
@@ -2844,6 +3515,9 @@ mod tests {
             online: true,
             url: Some("https://test.ts.net".into()),
             note: "configured".into(),
+            effective_https_port: None,
+            relocated_from: None,
+            exit_detail: None,
         };
         controller.publish(
             Health::Up,
@@ -2857,7 +3531,7 @@ mod tests {
             .mark_public_result(&expected, false, "legacy failed")
             .unwrap();
         controller
-            .mark_agent_public_result(&expected, token_version.as_deref(), &policy, true)
+            .mark_agent_public_result(&expected, token_version.as_deref(), &policy, true, None)
             .await
             .unwrap();
         controller.publish(Health::Up, true, observation, "configured".into(), 1234);
@@ -2869,13 +3543,107 @@ mod tests {
         assert_eq!(controller.status().agent_public_verified, None);
         assert!(
             controller
-                .mark_agent_public_result(&expected, token_version.as_deref(), &policy, true)
+                .mark_agent_public_result(&expected, token_version.as_deref(), &policy, true, None)
                 .await
                 .is_err()
         );
         controller.shutdown().await;
         drop(controller);
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn runtime_logs_record_health_levels_public_probe_detail_and_setup_errors() {
+        let profile = profile();
+        let home = profile.home.clone();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("desktop-state.json"), "{broken-json").unwrap();
+        let broken = ServiceController::open_inner(profile.clone(), Some(0));
+        let startup_entries = broken.logs.recent(None, 50).entries;
+        assert!(startup_entries.iter().any(|r| {
+            r.text.contains("\"category\":\"service\"")
+                && r.text.contains("\"level\":\"error\"")
+                && r.text.contains("启动配置检查失败")
+        }));
+        drop(broken);
+        std::fs::remove_dir_all(&home).unwrap();
+
+        let clean_profile = super::tests::profile();
+        let clean_home = clean_profile.home.clone();
+        let controller = ServiceController::open_inner(clean_profile, Some(0));
+        controller
+            .save_file_access(AccessPolicy {
+                mode: ScopeMode::Folders,
+                roots: [("files".into(), clean_home.join("files"))].into(),
+                read: GrantScope::Folders,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        controller.set_agent_access(true).await.unwrap();
+        let (_probe_secret, _probe_guard, token_version, policy) =
+            controller.agent_probe_context().await.unwrap();
+        let observation = TunnelObservation {
+            effective_https_port: None,
+            relocated_from: None,
+            cloudflare_diagnostic: None,
+            configured: true,
+            online: true,
+            url: Some("https://test.ts.net".into()),
+            note: "configured".into(),
+            exit_detail: None,
+        };
+        controller.publish(
+            Health::Up,
+            true,
+            observation.clone(),
+            "configured".into(),
+            1234,
+        );
+        let expected = controller.status();
+        controller
+            .mark_agent_public_result(
+                &expected,
+                token_version.as_deref(),
+                &policy,
+                false,
+                Some("stage=status http=502"),
+            )
+            .await
+            .unwrap();
+        controller.publish(
+            Health::Degraded,
+            true,
+            Default::default(),
+            "degraded-note".into(),
+            1234,
+        );
+        controller.publish(
+            Health::Down,
+            false,
+            Default::default(),
+            "down-note".into(),
+            1234,
+        );
+        let entries = controller.logs.recent(None, 100).entries;
+        assert!(entries.iter().any(|r| {
+            r.text.contains("\"category\":\"health\"")
+                && r.text.contains("\"level\":\"warning\"")
+                && r.text.contains("stage=status http=502")
+        }));
+        assert!(entries.iter().any(|r| {
+            r.text.contains("\"category\":\"tunnel\"")
+                && r.text.contains("\"level\":\"warning\"")
+                && r.text.contains("degraded-note")
+        }));
+        assert!(entries.iter().any(|r| {
+            r.text.contains("\"category\":\"tunnel\"")
+                && r.text.contains("\"level\":\"error\"")
+                && r.text.contains("down-note")
+        }));
+        controller.shutdown().await;
+        drop(controller);
+        std::fs::remove_dir_all(clean_home).unwrap();
     }
     #[tokio::test]
     async fn failed_installer_can_restore_the_persisted_connection_intent() {
@@ -2930,7 +3698,7 @@ mod tests {
         let logs_before = controller.logs.recent(None, 1000).last_seq;
         let state_before = std::fs::read(controller.profile.state_path()).unwrap();
         controller
-            .set_provider(controller.snapshot().desktop.provider)
+            .set_provider(controller.snapshot().desktop.provider, false)
             .await
             .unwrap();
         assert_eq!(controller.status().api_port, port);
@@ -2981,6 +3749,253 @@ mod tests {
         }
         assert!(controller.status().api_up);
         controller.toggle(false).await.unwrap();
+        drop(controller);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn exec_ceiling_busy_gate_is_global_across_principals() {
+        use crate::core::exec_policy::{ExecMode, ExecRequest};
+        use crate::core::exec_runtime::{ExecJobStatus, ExecSubmitError};
+        let profile = profile();
+        let home = profile.home.clone();
+        let controller = ServiceController::open_inner(profile, Some(0));
+        let mut policy = AccessPolicy {
+            mode: ScopeMode::Folders,
+            search: GrantScope::Folders,
+            read: GrantScope::Folders,
+            write: GrantScope::Folders,
+            ..Default::default()
+        };
+        for alias in ["a", "b"] {
+            let path = home.join("files").join(alias);
+            std::fs::create_dir_all(&path).unwrap();
+            policy.roots.insert(alias.into(), path);
+        }
+        controller.save_file_access(policy).await.unwrap();
+        let issued_a = controller
+            .create_agent_token(AgentTokenDraft::default())
+            .await
+            .unwrap();
+        let issued_b = controller
+            .create_agent_token(AgentTokenDraft::default())
+            .await
+            .unwrap();
+        let principal_a = controller
+            .access
+            .principal_by_id(&issued_a.token.id)
+            .unwrap();
+        let principal_b = controller
+            .access
+            .principal_by_id(&issued_b.token.id)
+            .unwrap();
+        controller.set_exec_enabled(true).await.unwrap();
+        controller.exec.set_exec_concurrency_limit(2);
+        let submit_ping = |principal: &crate::core::agent_tokens::AgentPrincipal, alias: &str| {
+            controller.exec.submit(
+                principal,
+                ExecRequest {
+                    root: alias.into(),
+                    mode: ExecMode::Cmd,
+                    command: Some("ping -n 30 127.0.0.1".into()),
+                    ..Default::default()
+                },
+                controller.access.legacy_requests.read().unwrap(),
+                "test",
+            )
+        };
+        let wait_running = |token_id: &str, job_id: &str| {
+            for _ in 0..40 {
+                if controller
+                    .exec
+                    .get_job_for(token_id, job_id)
+                    .map(|view| view.status == ExecJobStatus::Running)
+                    .unwrap_or(false)
+                {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            panic!("job {job_id} did not reach Running");
+        };
+        // First job (principal A) is approved and starts running.
+        let first = submit_ping(&principal_a, "a").unwrap().1;
+        controller
+            .resolve_exec_approval(&first.approval.unwrap().id, ApprovalDecision::AllowOnce)
+            .unwrap();
+        wait_running(&principal_a.token_id, &first.job_id);
+        // Second job (principal B) fills the shared pool.
+        let second = submit_ping(&principal_b, "b").unwrap().1;
+        controller
+            .resolve_exec_approval(&second.approval.unwrap().id, ApprovalDecision::AllowOnce)
+            .unwrap();
+        wait_running(&principal_b.token_id, &second.job_id);
+        // The pool is global: the next submit is Busy, whichever principal asks.
+        assert!(matches!(
+            submit_ping(&principal_a, "a"),
+            Err(ExecSubmitError::Busy)
+        ));
+        assert!(matches!(
+            submit_ping(&principal_b, "b"),
+            Err(ExecSubmitError::Busy)
+        ));
+        // Cancel the two running jobs and wait for them to terminate, so
+        // their processes no longer hold the fixture directory open.
+        controller
+            .exec
+            .cancel_job_for(&principal_a.token_id, &first.job_id);
+        controller
+            .exec
+            .cancel_job_for(&principal_b.token_id, &second.job_id);
+        for (token_id, job_id) in [
+            (&principal_a.token_id, &first.job_id),
+            (&principal_b.token_id, &second.job_id),
+        ] {
+            for _ in 0..40 {
+                if controller
+                    .exec
+                    .get_job_for(token_id, job_id)
+                    .map(|view| view.status.is_terminal())
+                    .unwrap_or(true)
+                {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+        drop(controller);
+        // Windows releases the cancelled jobs' file handles asynchronously;
+        // retry the fixture cleanup briefly instead of racing it.
+        for attempt in 0..20 {
+            match std::fs::remove_dir_all(&home) {
+                Ok(()) => break,
+                Err(_) if attempt < 19 => std::thread::sleep(std::time::Duration::from_millis(250)),
+                Err(err) => panic!("failed to remove fixture dir: {err}"),
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn exec_submit_returns_promptly_despite_large_wait_ms() {
+        use crate::core::exec_policy::{ExecMode, ExecRequest};
+        use crate::core::exec_runtime::ExecJobStatus;
+        let profile = profile();
+        let home = profile.home.clone();
+        let controller = ServiceController::open_inner(profile, Some(0));
+        let mut policy = AccessPolicy {
+            mode: ScopeMode::Folders,
+            search: GrantScope::Folders,
+            read: GrantScope::Folders,
+            write: GrantScope::Folders,
+            ..Default::default()
+        };
+        let path = home.join("files").join("a");
+        std::fs::create_dir_all(&path).unwrap();
+        policy.roots.insert("a".into(), path);
+        controller.save_file_access(policy).await.unwrap();
+        let issued = controller
+            .create_agent_token(AgentTokenDraft::default())
+            .await
+            .unwrap();
+        let principal = controller.access.principal_by_id(&issued.token.id).unwrap();
+        controller.set_exec_enabled(true).await.unwrap();
+        let started = std::time::Instant::now();
+        let view = controller
+            .exec
+            .submit(
+                &principal,
+                ExecRequest {
+                    root: "a".into(),
+                    mode: ExecMode::Cmd,
+                    command: Some("ping -n 30 127.0.0.1".into()),
+                    wait_ms: Some(10_000),
+                    ..Default::default()
+                },
+                controller.access.legacy_requests.read().unwrap(),
+                "test",
+            )
+            .unwrap()
+            .1;
+        // The short-wait no longer runs inside submit: an approval-bound job
+        // returns at once instead of burning the full wait_ms on a completion
+        // signal that cannot fire yet. (Before the relocation this took the
+        // full ~10 s, holding a file_jobs permit the whole time.)
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(view.status, ExecJobStatus::AwaitingApproval);
+        // The relocated wait itself still waits: on a job that has not
+        // finished, wait_for_job returns only after roughly the requested
+        // wait, not instantly.
+        let wait_started = std::time::Instant::now();
+        controller
+            .exec
+            .wait_for_job(&principal.token_id, &view.job_id, Some(300));
+        assert!(wait_started.elapsed() >= std::time::Duration::from_millis(250));
+        drop(controller);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn agent_exec_submit_awaiting_approval_returns_promptly_despite_large_wait_ms() {
+        let profile = profile();
+        let home = profile.home.clone();
+        profile.initialize_development().unwrap();
+        let project = home.join("files/demo-longpoll");
+        std::fs::create_dir_all(&project).unwrap();
+
+        let controller = ServiceController::open_inner(profile.clone(), Some(0));
+        controller
+            .save_file_access(AccessPolicy {
+                mode: ScopeMode::Folders,
+                roots: [("work".into(), home.join("files"))].into(),
+                search: GrantScope::Folders,
+                read: GrantScope::Folders,
+                write: GrantScope::Folders,
+                ..AccessPolicy::default()
+            })
+            .await
+            .unwrap();
+        let agent_key = controller
+            .create_agent_token(AgentTokenDraft::default())
+            .await
+            .unwrap()
+            .secret;
+        controller.set_exec_enabled(true).await.unwrap();
+        let port = controller.toggle(true).await.unwrap().api_port;
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap();
+        let origin = format!("http://127.0.0.1:{port}");
+
+        // An approval-bound submission with a large wait_ms must return 202
+        // promptly: the relocated wait in agent_exec_submit runs only for
+        // jobs that actually started executing (Running), never for
+        // AwaitingApproval. (Without the sink gate this POST blocks ~10 s.)
+        let started = std::time::Instant::now();
+        let resp = client
+            .post(format!("{origin}/agent/v1/exec"))
+            .bearer_auth(&agent_key)
+            .json(&json!({
+                "root": "work",
+                "cwd": "demo-longpoll",
+                "mode": "cmd",
+                "command": "start /b cmd /c \"ping -n 30 127.0.0.1 >nul\" & echo longpoll-ok",
+                "wait_ms": 10000
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 202);
+        let submit: Value = resp.json().await.unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(submit["status"], "awaiting_approval");
+        assert_eq!(controller.snapshot().pending_approvals.len(), 1);
         drop(controller);
         std::fs::remove_dir_all(home).unwrap();
     }
@@ -4818,6 +5833,7 @@ mod tests {
     #[tokio::test]
     async fn agent_connection_endpoint_reports_readonly_posture_across_providers() {
         use crate::core::access::{AccessPolicy, GrantScope, ScopeMode};
+        #[cfg(windows)]
         use crate::core::remote_approval::RemoteApprovalMode;
 
         let home = std::env::temp_dir().join(format!("muse-conn-posture-{}", token::generate()));
@@ -4854,11 +5870,14 @@ mod tests {
 
         // 默认 Tailscale Funnel + 远程审批关闭
         controller
-            .set_provider(ProviderSettings {
-                kind: ProviderKind::Tailscale,
-                https_port: 8443,
-                ..Default::default()
-            })
+            .set_provider(
+                ProviderSettings {
+                    kind: ProviderKind::Tailscale,
+                    https_port: 8443,
+                    ..Default::default()
+                },
+                false,
+            )
             .await
             .unwrap();
         controller.toggle(true).await.unwrap();
@@ -4886,11 +5905,14 @@ mod tests {
 
         // 切换为 Tailscale Serve（Windows 下同步开启远程审批与 PIN）
         controller
-            .set_provider(ProviderSettings {
-                kind: ProviderKind::TailscaleServe,
-                https_port: 443,
-                ..Default::default()
-            })
+            .set_provider(
+                ProviderSettings {
+                    kind: ProviderKind::TailscaleServe,
+                    https_port: 443,
+                    ..Default::default()
+                },
+                false,
+            )
             .await
             .unwrap();
         #[cfg(windows)]
@@ -4934,12 +5956,15 @@ mod tests {
 
         // 切换为 Cloudflare 命名隧道（公网，无 https_port）
         controller
-            .set_provider(ProviderSettings {
-                kind: ProviderKind::CloudflareNamed,
-                tunnel_id: "cf_secret_tunnel_id".into(),
-                hostname: "private.example.com".into(),
-                ..Default::default()
-            })
+            .set_provider(
+                ProviderSettings {
+                    kind: ProviderKind::CloudflareNamed,
+                    tunnel_id: "cf_secret_tunnel_id".into(),
+                    hostname: "private.example.com".into(),
+                    ..Default::default()
+                },
+                false,
+            )
             .await
             .unwrap();
         let origin = format!("http://127.0.0.1:{}", controller.status().api_port);
@@ -4976,5 +6001,471 @@ mod tests {
         controller.shutdown().await;
         drop(controller);
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn agent_connection_switch_request_requires_local_confirmation_and_guides_cloudflare() {
+        let profile = profile();
+        let home = profile.home.clone();
+        profile.initialize_development().unwrap();
+
+        let controller = ServiceController::open_inner(profile.clone(), Some(0));
+        controller
+            .save_file_access(AccessPolicy {
+                mode: ScopeMode::Folders,
+                roots: [("work".into(), home.join("files"))].into(),
+                read: GrantScope::Folders,
+                ..AccessPolicy::default()
+            })
+            .await
+            .unwrap();
+        let tok_a = controller
+            .create_agent_token(AgentTokenDraft {
+                note: "primary-muse".into(),
+                scopes: crate::core::agent_tokens::AgentTokenScopes::default(),
+                roots: None,
+            })
+            .await
+            .unwrap();
+        let tok_b = controller
+            .create_agent_token(AgentTokenDraft {
+                note: "other-muse".into(),
+                scopes: crate::core::agent_tokens::AgentTokenScopes::default(),
+                roots: None,
+            })
+            .await
+            .unwrap();
+
+        let port = controller.toggle(true).await.unwrap().api_port;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap();
+        let origin = format!("http://127.0.0.1:{port}");
+
+        // 1. Posture reports readiness flags without leaking any secrets
+        let posture: Value = client
+            .get(format!("{origin}/agent/v1/connection"))
+            .bearer_auth(&tok_a.secret)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(posture["provider"], "tailscale_funnel");
+        assert_eq!(posture["tailscale_cli_ready"], true);
+        assert_eq!(posture["cloudflare_configured"], false);
+        assert!(posture["pending_switch"].is_null());
+
+        // 2. Unconfigured Cloudflare switch request returns 409 guidance and does NOT pop confirmation
+        let cf_resp = client
+            .post(format!("{origin}/agent/v1/connection/switch-request"))
+            .bearer_auth(&tok_a.secret)
+            .json(&json!({
+                "provider": "cloudflare_named",
+                "reason": "Want to switch to Cloudflare custom domain"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cf_resp.status(), 409);
+        let cf_body: Value = cf_resp.json().await.unwrap();
+        assert_eq!(cf_body["error"], "cloudflare_not_configured");
+        assert_eq!(cf_body["manual_setup_required"], true);
+        assert!(cf_body["steps"].as_array().is_some_and(|s| !s.is_empty()));
+        assert!(controller.snapshot().pending_connection_switch.is_none());
+
+        // 3. Even lowering exposure (Funnel -> Serve) requires local confirmation and returns 202
+        let resp = client
+            .post(format!("{origin}/agent/v1/connection/switch-request"))
+            .bearer_auth(&tok_a.secret)
+            .json(&json!({
+                "provider": "tailscale_serve",
+                "reason": "Reduce exposure to Tailnet only"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 202);
+        let accepted: Value = resp.json().await.unwrap();
+        let req_id = accepted["request_id"].as_str().unwrap().to_owned();
+        assert_eq!(accepted["status"], "awaiting_confirmation");
+        assert_eq!(accepted["exposure_change"], "narrow_to_tailnet");
+        assert_eq!(accepted["address_will_change"], false);
+        // Provider has NOT switched silently
+        assert_eq!(
+            controller.desktop_state().provider.kind,
+            ProviderKind::Tailscale
+        );
+        let pending = controller.snapshot().pending_connection_switch.unwrap();
+        assert_eq!(pending.id, req_id);
+        assert_eq!(pending.to_provider, "tailscale_serve");
+
+        // 4. Duplicate request returns 409; other token cannot inspect request status
+        assert_eq!(
+            client
+                .post(format!("{origin}/agent/v1/connection/switch-request"))
+                .bearer_auth(&tok_b.secret)
+                .json(&json!({
+                    "provider": "tailscale_serve",
+                    "reason": "Another switch"
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            409
+        );
+        assert_eq!(
+            client
+                .get(format!(
+                    "{origin}/agent/v1/connection/switch-request/{req_id}"
+                ))
+                .bearer_auth(&tok_b.secret)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+
+        // 5. Local deny keeps current provider intact
+        assert_eq!(
+            controller
+                .resolve_connection_switch(&req_id, false)
+                .unwrap(),
+            true
+        );
+        assert!(controller.snapshot().pending_connection_switch.is_none());
+        assert_eq!(
+            controller.desktop_state().provider.kind,
+            ProviderKind::Tailscale
+        );
+        let status_body: Value = client
+            .get(format!(
+                "{origin}/agent/v1/connection/switch-request/{req_id}"
+            ))
+            .bearer_auth(&tok_a.secret)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status_body["status"], "denied");
+
+        // 6. Approved switch to Tailscale Serve :8443 waits ~500ms then applies
+        let resp2 = client
+            .post(format!("{origin}/agent/v1/connection/switch-request"))
+            .bearer_auth(&tok_a.secret)
+            .json(&json!({
+                "provider": "tailscale_serve",
+                "https_port": 8443,
+                "reason": "Switch to Tailnet Serve on 8443"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), 202);
+        let accepted2: Value = resp2.json().await.unwrap();
+        let req2_id = accepted2["request_id"].as_str().unwrap().to_owned();
+        assert_eq!(accepted2["address_will_change"], true);
+        // Call from a plain OS thread (no Tokio context) to prove approval never panics
+        // when invoked outside a Tokio reactor (e.g. a synchronous Tauri/UI thread).
+        let resolver = Arc::clone(&controller);
+        let req2_for_thread = req2_id.clone();
+        assert_eq!(
+            std::thread::spawn(move || resolver.resolve_connection_switch(&req2_for_thread, true))
+                .join()
+                .expect("resolve_connection_switch must not panic off a Tokio thread")
+                .unwrap(),
+            true
+        );
+        // Immediately after approval (< 500ms), status is applying and old provider still active
+        let mid_status = controller
+            .get_connection_switch_status(&tok_a.token.id, &req2_id)
+            .unwrap();
+        assert_eq!(
+            mid_status.status,
+            crate::core::tunnel_switch::SwitchRequestStatus::Applying
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let st = controller
+                    .get_connection_switch_status(&tok_a.token.id, &req2_id)
+                    .unwrap();
+                if st.status == crate::core::tunnel_switch::SwitchRequestStatus::Completed {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let after_provider = controller.desktop_state().provider;
+        assert_eq!(after_provider.kind, ProviderKind::TailscaleServe);
+        assert_eq!(after_provider.https_port, 8443);
+
+        // 7. Configuring Cloudflare once and switching back to Serve preserves saved_cloudflare
+        controller
+            .set_provider(
+                ProviderSettings {
+                    kind: ProviderKind::CloudflareNamed,
+                    tunnel_id: "cf_saved_tunnel_01".into(),
+                    hostname: "muse-secret.example.com".into(),
+                    https_port: 443,
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        controller
+            .set_provider(
+                ProviderSettings {
+                    kind: ProviderKind::TailscaleServe,
+                    tunnel_id: String::new(),
+                    hostname: String::new(),
+                    https_port: 443,
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        let origin = format!("http://127.0.0.1:{}", controller.status().api_port);
+        let posture2: Value = client
+            .get(format!("{origin}/agent/v1/connection"))
+            .bearer_auth(&tok_a.secret)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(posture2["cloudflare_configured"], true);
+        assert!(!posture2.to_string().contains("cf_saved_tunnel_01"));
+        assert!(!posture2.to_string().contains("muse-secret.example.com"));
+
+        // Now switch-request to cloudflare_named succeeds with 202 and completes on approval
+        let resp3 = client
+            .post(format!("{origin}/agent/v1/connection/switch-request"))
+            .bearer_auth(&tok_a.secret)
+            .json(&json!({
+                "provider": "cloudflare_named",
+                "reason": "Switch back to configured Cloudflare tunnel"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp3.status(), 202);
+        let accepted3: Value = resp3.json().await.unwrap();
+        let req3_id = accepted3["request_id"].as_str().unwrap().to_owned();
+        assert_eq!(accepted3["exposure_change"], "expand_to_public");
+        assert_eq!(accepted3["address_will_change"], true);
+        assert_eq!(
+            controller
+                .resolve_connection_switch(&req3_id, true)
+                .unwrap(),
+            true
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let st = controller
+                    .get_connection_switch_status(&tok_a.token.id, &req3_id)
+                    .unwrap();
+                if st.status == crate::core::tunnel_switch::SwitchRequestStatus::Completed {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let final_provider = controller.desktop_state().provider;
+        assert_eq!(final_provider.kind, ProviderKind::CloudflareNamed);
+        assert_eq!(final_provider.tunnel_id, "cf_saved_tunnel_01");
+        assert_eq!(final_provider.hostname, "muse-secret.example.com");
+
+        controller.shutdown().await;
+        drop(controller);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_health_probe_handles_keepalive_chunked_and_reports_diagnostic_stages() {
+        // 1. Keep-alive server that sends full Content-Length body without closing TCP FIN
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = socket.read(&mut req_buf).await;
+            let body = r#"{"ok":true,"version":"1"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+            socket.flush().await.unwrap();
+            // Intentionally keep socket open until client finishes
+            let _ = hold_rx.await;
+        });
+        let started = std::time::Instant::now();
+        let res = probe_local_http_health(
+            port,
+            "/agent/v1/health",
+            "secret-probe-token-never-log",
+            Duration::from_secs(3),
+            api::matches_agent_health,
+        )
+        .await;
+        assert!(
+            res.is_ok(),
+            "keep-alive Content-Length response failed: {res:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "probe should not wait for TCP FIN when Content-Length is satisfied"
+        );
+        let _ = hold_tx.send(());
+        let _ = server.await;
+
+        // 2. HTTP/1.0 + Transfer-Encoding: chunked without TCP FIN
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = socket.read(&mut req_buf).await;
+            let body = r#"{"ok":true,"version":"1"}"#;
+            let resp = format!(
+                "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                body.len(),
+                body
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+            socket.flush().await.unwrap();
+            let _ = hold_rx.await;
+        });
+        let res = probe_local_http_health(
+            port,
+            "/agent/v1/health",
+            "secret-probe-token-never-log",
+            Duration::from_secs(3),
+            api::matches_agent_health,
+        )
+        .await;
+        assert!(res.is_ok(), "chunked HTTP/1.0 response failed: {res:?}");
+        let _ = hold_tx.send(());
+        let _ = server.await;
+
+        // 3. Stalled server produces stage=read timeout diagnostic with received=0B
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.unwrap();
+            let _ = hold_rx.await;
+        });
+        let err = probe_local_http_health(
+            port,
+            "/agent/v1/health",
+            "secret-probe-token-never-log",
+            Duration::from_millis(200),
+            api::matches_agent_health,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("timeout"), "unexpected error: {err}");
+        assert!(err.contains("stage=read"), "unexpected error: {err}");
+        assert!(err.contains("received=0B"), "unexpected error: {err}");
+        assert!(!err.contains("secret-probe-token"));
+        let _ = hold_tx.send(());
+        let _ = server.await;
+
+        // 4. Non-200 status produces stage=status diagnostic without leaking token
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = socket.read(&mut req_buf).await;
+            let _ = socket
+                .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\n\r\n{}")
+                .await;
+        });
+        let err = probe_local_http_health(
+            port,
+            "/agent/v1/health",
+            "secret-probe-token-never-log",
+            Duration::from_secs(2),
+            api::matches_agent_health,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("stage=status"), "unexpected error: {err}");
+        assert!(err.contains("HTTP/1.1 401"), "unexpected error: {err}");
+        assert!(!err.contains("secret-probe-token"));
+        let _ = server.await;
+
+        // 5. Invalid payload produces stage=body diagnostic without leaking foreign body content
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = socket.read(&mut req_buf).await;
+            let body = r#"{"secret_foreign_service":"do-not-leak"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        });
+        let err = probe_local_http_health(
+            port,
+            "/agent/v1/health",
+            "secret-probe-token-never-log",
+            Duration::from_secs(2),
+            api::matches_agent_health,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("stage=body"), "unexpected error: {err}");
+        assert!(!err.contains("do-not-leak"));
+        let _ = server.await;
+
+        // 6. Unbound port produces stage=connect diagnostic
+        let temp_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let closed_port = temp_listener.local_addr().unwrap().port();
+        drop(temp_listener);
+        let err = probe_local_http_health(
+            closed_port,
+            "/agent/v1/health",
+            "secret-probe-token-never-log",
+            Duration::from_secs(2),
+            api::matches_agent_health,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("stage=connect"), "unexpected error: {err}");
     }
 }
