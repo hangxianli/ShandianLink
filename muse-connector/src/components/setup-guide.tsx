@@ -1,7 +1,9 @@
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { toast } from "sonner";
 import { useLanguage } from "@/lib/i18n";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowRight, Check, ChevronDown, ChevronUp, Clipboard, Copy, ExternalLink, RefreshCw } from "lucide-react";
+import { CopyLabel } from "@/components/copy-label";
 import type { Confirmation } from "@/components/feedback";
 import DeviceNameField from "@/components/device-name-field";
 import { Button } from "@/components/ui/button";
@@ -56,6 +58,10 @@ export default function SetupGuide({
   const [verification, setVerification] = useState<SetupVerification | null>(() => readSetupVerification(verificationKey));
   const [selectedAlias, setSelectedAlias] = useState<string | null>(verification?.alias ?? null);
   const [copied, setCopied] = useState<{ text: string; scope: string | null; ok: boolean } | null>(null);
+  const [instructionCopiedFlash, setInstructionCopiedFlash] = useState(false);
+  const [tokenCopiedFlash, setTokenCopiedFlash] = useState(false);
+  const instructionCopyTimer = useRef<number | null>(null);
+  const tokenCopyTimer = useRef<number | null>(null);
   const [actionError, setActionError] = useState<{ step: number; message: string } | null>(null);
   const [credentialError, setCredentialError] = useState<{ scope: string | null; message: string } | null>(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -110,7 +116,19 @@ export default function SetupGuide({
     )
     : null;
 
-  useEffect(() => setCopied(null), [deviceName.saved]);
+  useEffect(() => {
+    setCopied(null);
+    setInstructionCopiedFlash(false);
+  }, [deviceName.saved]);
+
+  useEffect(() => {
+    setTokenCopiedFlash(false);
+  }, [primaryToken?.id]);
+
+  useEffect(() => () => {
+    if (instructionCopyTimer.current !== null) window.clearTimeout(instructionCopyTimer.current);
+    if (tokenCopyTimer.current !== null) window.clearTimeout(tokenCopyTimer.current);
+  }, []);
 
   useEffect(() => {
     if (verification && !saved) {
@@ -197,9 +215,21 @@ export default function SetupGuide({
     try {
       await navigator.clipboard.writeText(instructions);
       setCopied({ text: instructions, scope, ok: true });
+      if (tokenCopyTimer.current !== null) {
+        window.clearTimeout(tokenCopyTimer.current);
+        tokenCopyTimer.current = null;
+      }
+      setTokenCopiedFlash(false);
+      if (instructionCopyTimer.current !== null) window.clearTimeout(instructionCopyTimer.current);
+      setInstructionCopiedFlash(true);
+      instructionCopyTimer.current = window.setTimeout(() => {
+        instructionCopyTimer.current = null;
+        setInstructionCopiedFlash(false);
+      }, 2000);
       toast.success(t("说明已复制，可以发给 Muse。"));
     } catch {
       setCopied({ text: instructions, scope, ok: false });
+      setInstructionCopiedFlash(false);
       toast.error(t("复制失败，请手动选中复制。"));
     }
   };
@@ -255,24 +285,33 @@ export default function SetupGuide({
   };
   const canCopyToken = !!activeSecret || !!primaryToken?.has_pending_secret;
   const copyToken = async () => {
-    if (!canCopyToken || !primaryToken) return;
+    if (!canCopyToken || !primaryToken || busy) return;
     setCredentialError(null);
-    const result = activeSecret
-      ? await bridge.run(
-        t("正在复制专用令牌"),
-        "copy_secret_text",
-        { secret: activeSecret },
-        t("令牌已复制，请粘贴到 Muse 安全卡片"),
-        false,
-      )
-      : await bridge.run(
-        t("正在复制专用令牌"),
-        "copy_pending_agent_token",
-        { id: primaryToken.id },
-        t("令牌已复制，请粘贴到 Muse 安全卡片"),
-        false,
-      );
-    if (!result.ok) setCredentialError({ scope, message: result.error });
+    try {
+      if (activeSecret) {
+        if (isTauri()) {
+          await invoke("copy_secret_text", { secret: activeSecret });
+        } else {
+          await navigator.clipboard.writeText(activeSecret);
+        }
+      } else {
+        await invoke("copy_pending_agent_token", { id: primaryToken.id });
+      }
+      toast.success(t("令牌已复制，请粘贴到 Muse 安全卡片"));
+      if (instructionCopyTimer.current !== null) {
+        window.clearTimeout(instructionCopyTimer.current);
+        instructionCopyTimer.current = null;
+      }
+      setInstructionCopiedFlash(false);
+      if (tokenCopyTimer.current !== null) window.clearTimeout(tokenCopyTimer.current);
+      setTokenCopiedFlash(true);
+      tokenCopyTimer.current = window.setTimeout(() => {
+        tokenCopyTimer.current = null;
+        setTokenCopiedFlash(false);
+      }, 2000);
+    } catch (e) {
+      setCredentialError({ scope, message: String(e) });
+    }
   };
   const next = (read: boolean) => {
     if (!address || !scope || busy || (read ? !handedOff : !publicReady || !instructions)) return;
@@ -403,16 +442,25 @@ export default function SetupGuide({
         <Button
           size="sm"
           variant={showCredentialActions ? "outline" : "default"}
+          className="px-2.5"
           disabled={busy || !instructions}
           onClick={() => void copyInstructions()}
         >
-          {copyState?.ok ? <Check data-icon="inline-start" /> : <Clipboard data-icon="inline-start" />}
-          {copyState?.ok ? t("说明已复制") : showCredentialActions ? t("重新复制说明") : t("复制接入说明")}
+          <CopyLabel
+            copied={!!(copyState?.ok && instructionCopiedFlash)}
+            icon={<Clipboard className="size-4 shrink-0" />}
+            label={showCredentialActions ? t("重新复制说明") : t("复制接入说明")}
+            copiedLabel={t("说明已复制")}
+          />
         </Button>
         {canCopyToken ? (
-          <Button size="sm" variant="outline" disabled={busy} onClick={() => void copyToken()}>
-            <Copy data-icon="inline-start" />
-            {t("复制专用令牌")}
+          <Button size="sm" variant="outline" className="px-2.5" disabled={busy} onClick={() => void copyToken()}>
+            <CopyLabel
+              copied={tokenCopiedFlash}
+              icon={<Copy className="size-4 shrink-0" />}
+              label={t("复制专用令牌")}
+              copiedLabel={t("令牌已复制")}
+            />
           </Button>
         ) : primaryToken ? (
           <Button size="sm" variant="outline" disabled={busy} onClick={rotateGuideToken}>

@@ -8,6 +8,25 @@
 
 ## [Unreleased]
 
+## [v0.5.7] - 2026-12-08
+
+### 추가됨
+- **Rust 백엔드 전체 4개 언어 현지화 및 회귀 방지 가드 도입**([#8](https://github.com/hangxianli/ShandianLink/pull/8), [@andyvandaric](https://github.com/andyvandaric) 기여): 백엔드의 모든 오류 메시지, 상태 안내 및 런타임 로그가 앱 언어 설정(간체 중국어·영어·일본어·한국어)을 완전히 따르도록 전환해 비중국어 환경의 중국어 하드코딩 출력을 해소했습니다.
+  - `profile.rs`에 `CURRENT_LANGUAGE`, `msg`/`msgf`/`msg_for`/`msgf_for` 및 두 가지 정적 가드 테스트(예외 목록이 빈 `no_hardcoded_cjk_outside_localization_calls`와 일본어/한국어 슬롯의 영어 자리표시자를 차단하는 `no_english_placeholders_in_ja_ko_slots`)를 추가하고, 테스트 빌드에서는 `#[cfg(test)] thread_local!` 스레드 격리로 병렬 테스트 간 경쟁 상태를 제거했습니다.
+  - `v0.5.4`에서 추가된 `core/everything.rs` 저하 진단 로그와 `tunnel.rs` 포트 재배치 오류를 포함해 백엔드 프로덕션 소스 24개 전체의 일본어·한국어 번역을 빠짐없이 완성했습니다.
+
+### 수정 및 개선
+- **Windows 명령 실행 시 PyTorch / CUDA / 대형 빌드 등 고메모리 작업의 크래시 및 오류 대화상자 멈춤 현상 수정**([#8](https://github.com/hangxianli/ShandianLink/pull/8))([#42](https://github.com/Aenvo/MuseLink/issues/42), [@teddyztd](https://github.com/teddyztd) 제보): Windows 샌드박스 JobObject의 메모리 커밋 및 프로세스 수 상한을 호스트 물리 메모리에 맞춰 동적으로 상향하고, 명시적으로 승인된 `unsandboxed` 명령에서는 인위적 메모리/프로세스 상한을 제거했으며, `SEM_NOGPFAULTERRORBOX` 상속으로 네이티브 크래시 시 시스템 오류 팝업이 작업을 시간 초과까지 막는 현상을 방지했습니다.
+  - 하드코딩되어 있던 `2 GiB` `JOB_OBJECT_LIMIT_JOB_MEMORY` 상한을 호스트 물리 메모리의 50%(`4–16 GiB` 범위로 클램핑)로 변경하고 기본 프로세스 상한을 `64`에서 `256`으로 확대했으며, 로컬 `config.json`에 로컬 전용 `exec_memory_limit_mb` 옵션을 추가했습니다(`0`이면 커밋 상한 비활성화, 양수는 `512 MiB–256 GiB`로 클램핑).
+  - 명시적으로 승인된 `unsandboxed` 작업은 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`만 유지해 취소·시간 초과·종료 시 하위 프로세스 트리를 깔끔히 정리하면서 메모리/프로세스 상한을 적용하지 않도록 했으며, `core/sandbox.rs`에서 자식 프로세스 실행 전 `SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX`를 활성화했습니다.
+
+- **모든 언어에서 제품명을 ShandianLink로 통일**([#8](https://github.com/hangxianli/ShandianLink/pull/8)): 간체 중국어 UI 제목, 창 제목, 시스템 트레이, 설정/정보 설명, 업데이트 알림 및 원격 승인 콘솔을 포함해 제품 표시명을 모두 `ShandianLink`로 통일했습니다.
+- **복사 버튼 피드백 인터랙션 통일**([#8](https://github.com/hangxianli/ShandianLink/pull/8)): 「토큰 안전 복사」「토큰 복사」「전용 토큰 복사」「연결 안내 복사」「이름 변경 안내 복사」 및 주소 복사 버튼 클릭 시 아이콘이 체크 표시로 전환되고 2초간 「토큰 복사됨 / 안내 복사됨 / 복사됨」 문구와 성공 토스트를 일관되게 표시합니다.
+- **Muse 보안 카드 토큰 등록 시 루트 `GET /`가 404를 반환해 연결에 실패하던 문제 수정**([#8](https://github.com/hangxianli/ShandianLink/pull/8))([#41](https://github.com/Aenvo/MuseLink/issues/41), [@KenNakanaka](https://github.com/KenNakanaka) 제보): 공개 주소 루트 경로 `/`에 민감 정보가 없는 최소 상태 응답을 추가해 보안 카드의 사전 연결 확인이 통과하고 `/agent/v1` 토큰 검증으로 정상 진행되도록 했습니다.
+  - `core/api.rs` 루트 라우터에 `GET /`(Axum이 `HEAD /`도 함께 처리)을 등록해 레거시 `/api/*` 활성화 여부와 무관하게 `Cache-Control: no-store`와 함께 `200 {"ok":true}`를 반환합니다. 버전·경로·토큰 상태는 노출하지 않으며 `allow_unauth` 속도 제한(초과 시 `429`)을 유지하고 `POST /` 및 미정의 경로는 기존대로 `404`를 반환합니다.
+  - 공개 상태 확인은 `Stats::hit_public`으로 별도 집계해 인증 실패 횟수나 파일 활동 통계를 오염시키지 않도록 했으며, `health_probe_audit_states`로 최초 `200`은 기록하되 연속 `200` 중복 기록은 억제(오류 또는 재연결 시 초기화)하고 단위 테스트와 실제 TCP 루프백 계약 테스트(`tests/tcp_contract.rs`)를 추가했습니다.
+  - `lib.rs`와 `service.rs`에서 런타임 언어 초기화를 앞당겨(OS 로캘 선반영 후 `AccessRuntime::open` 전에 `desktop-state.json` 언어 적용) 콜드 스타트 초기 구성 오류도 사용자 언어로 표시되도록 했습니다.
+
 ## [v0.5.5] - 2026-12-07
 
 ### 추가됨

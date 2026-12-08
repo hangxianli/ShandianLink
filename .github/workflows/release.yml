@@ -205,7 +205,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $version = "${{ needs.source.outputs.version }}"
-          $expectedName = "MuseLink-$version-windows-x64-setup.exe"
+          $expectedName = "ShandianLink-$version-windows-x64-setup.exe"
           $signedDir = "${{ steps.win_pack.outputs.signed_dir }}"
           $finalInstaller = "${{ steps.win_pack.outputs.installer_path }}"
           $finalSig = "$finalInstaller.sig"
