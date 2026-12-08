@@ -8,6 +8,25 @@ This changelog tracks feature updates, security hardening, and bug fixes for Sha
 
 ## [Unreleased]
 
+## [v0.5.7] - 2026-12-08
+
+### Added
+- **Full four-locale Rust backend localization & regression guards** ([#8](https://github.com/hangxianli/ShandianLink/pull/8), thanks to [@andyvandaric](https://github.com/andyvandaric)): All backend errors, status notes, and runtime logs now follow the app language across Simplified Chinese, English, Japanese, and Korean, eliminating hardcoded Chinese backend strings in non-Chinese UI sessions.
+  - Added `CURRENT_LANGUAGE`, `msg`/`msgf`/`msg_for`/`msgf_for`, and two static guard tests in `profile.rs`: `no_hardcoded_cjk_outside_localization_calls` (with an empty exemption list) and `no_english_placeholders_in_ja_ko_slots` (preventing English placeholders in Japanese/Korean slots); test builds isolate `CURRENT_LANGUAGE` per thread via `#[cfg(test)] thread_local!` to eliminate cross-test concurrency races.
+  - Localized all 24 production backend source files (including `v0.5.4` additions in `core/everything.rs` degradation logs and `tunnel.rs` port-relocation errors) with complete Japanese and Korean translations while preserving placeholder order and redaction boundaries.
+
+### Fixed & Improved
+- **Fix Windows `exec` memory-limit crashes (e.g., PyTorch / CUDA / large builds) and crash-dialog hangs**([#8](https://github.com/hangxianli/ShandianLink/pull/8)) ([#42](https://github.com/Aenvo/MuseLink/issues/42), reported by [@teddyztd](https://github.com/teddyztd)): Raised and dynamically scaled the Windows sandbox JobObject commit-memory and process limits, removed artificial memory/process caps for explicitly approved `unsandboxed` commands, and enabled `SEM_NOGPFAULTERRORBOX` inheritance so native child crashes exit immediately instead of stalling jobs behind modal Windows error dialogs.
+  - Replaced the hardcoded `2 GiB` Windows sandbox `JOB_OBJECT_LIMIT_JOB_MEMORY` cap with a host-RAM-scaled default (`total_phys / 2`, clamped to `4–16 GiB`), raised the default sandbox process limit from `64` to `256`, and added a local-only `exec_memory_limit_mb` setting in `config.json` (`0` disables the commit cap; positive values clamp to `512 MiB–256 GiB`).
+  - Explicitly approved `unsandboxed` jobs now attach only `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (preserving clean process-tree teardown on cancel/timeout/exit without imposing `JOB_MEMORY` or `ACTIVE_PROCESS` caps), and `core/sandbox.rs` enables `SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX` before spawning child processes.
+
+- **Unify product branding as ShandianLink across all locales**([#8](https://github.com/hangxianli/ShandianLink/pull/8)): Simplified Chinese UI headers, window titles, tray tooltips, Settings/About descriptions, update notifications, and the remote approval console now display `ShandianLink` consistently.
+- **Unify copy-button feedback interactions**([#8](https://github.com/hangxianli/ShandianLink/pull/8)): Token copy buttons ("Securely copy token", "Copy token", "Copy dedicated token"), instruction copy buttons, and URL copy buttons now consistently switch their icon to a checkmark with temporary copied text ("Token copied" / "Instructions copied" / "Copied") for 2 seconds alongside a success toast.
+- **Fix Muse security card registration failure caused by `404` on root `GET /`**([#8](https://github.com/hangxianli/ShandianLink/pull/8)) ([#41](https://github.com/Aenvo/MuseLink/issues/41), reported by [@KenNakanaka](https://github.com/KenNakanaka)): Added a minimal, non-sensitive status response at the root path `/` so Muse's security-card connectivity check succeeds and proceeds to token validation under `/agent/v1`.
+  - Mounted `GET /` (also answering `HEAD /` via Axum) on the root router in `core/api.rs`, returning `200 {"ok":true}` with `Cache-Control: no-store` regardless of the legacy `/api/*` toggle, revealing no version, paths, or token state while keeping `allow_unauth` rate limiting (`429` on abuse); `POST /` and unknown paths still fall back to `404`.
+  - Tracked public root checks via `Stats::hit_public` (avoiding false auth-failure increments or file-activity noise), reused `health_probe_audit_states` to log the first `200` while deduplicating repeated steady `200`s (resetting on errors or reconnect), and added unit tests plus a real TCP loopback contract test in `tests/tcp_contract.rs`.
+  - Seeded runtime language earlier in `lib.rs` and `service.rs` (from OS locale, then `desktop-state.json` before `AccessRuntime::open`) so early cold-start configuration errors match the user's language.
+
 ## [v0.5.5] - 2026-12-07
 
 ### Added

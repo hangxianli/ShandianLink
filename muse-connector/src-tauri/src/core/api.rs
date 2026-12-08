@@ -51,7 +51,7 @@ use super::tunnel_switch::{
     SwitchRequestInput, SwitchSubmitError, cloudflare_setup_guidance, tailscale_setup_guidance,
 };
 
-pub const VERSION: &str = "0.3"; // 协议版本，与 Python 版对齐
+pub const VERSION: &str = "0.3"; // protocol version, aligned with the Python implementation
 pub const MAX_READ_BYTES: u64 = 2 * 1024 * 1024;
 pub const MAX_AGENT_READ_BYTES: u64 = 10 * 1024 * 1024;
 pub const DEFAULT_CHUNK_READ_BYTES: u64 = 2 * 1024 * 1024;
@@ -131,6 +131,12 @@ pub struct Stats {
 }
 
 impl Stats {
+    fn hit_public(&self, record_time: bool) {
+        self.total.fetch_add(1, Ordering::Relaxed);
+        if record_time {
+            *self.last_request.lock().unwrap() = Some(now_iso());
+        }
+    }
     fn hit(&self, authed: bool, record_time: bool) {
         self.total.fetch_add(1, Ordering::Relaxed);
         if authed {
@@ -467,11 +473,22 @@ impl ApiState {
     }
     pub fn update_config(&self, cfg: BridgeConfig) -> Result<(), String> {
         if cfg.roots.is_empty() {
-            return Err("至少保留一个开放目录".into());
+            return Err(crate::profile::msg(
+                "至少保留一个开放目录",
+                "Keep at least one shared folder",
+                "共有フォルダーを少なくとも1つ残してください",
+                "공유 폴더를 하나 이상 유지하세요",
+            ));
         }
         cfg.ensure_roots().map_err(|e| e.to_string())?;
-        cfg.save_to(&self.inner.paths.config)
-            .map_err(|_| "保存文件配置失败，原配置已保留".to_string())?;
+        cfg.save_to(&self.inner.paths.config).map_err(|_| {
+            crate::profile::msg(
+                "保存文件配置失败，原配置已保留",
+                "Saving the file configuration failed; the original configuration was kept",
+                "ファイル設定の保存に失敗しました。元の設定が保持されています",
+                "파일 구성 저장에 실패했습니다. 원래 구성은 유지되었습니다",
+            )
+        })?;
         *self.inner.config.write().unwrap() = cfg;
         Ok(())
     }
@@ -480,17 +497,26 @@ impl ApiState {
     }
     fn rotate_token_if(&self, authorized: impl FnOnce(&str) -> bool) -> Result<bool, String> {
         // Complete admitted legacy writes before publishing a new credential.
-        let _guard = self
-            .inner
-            .token_update
-            .write()
-            .map_err(|_| "令牌更新锁不可用".to_string())?;
+        let _guard = self.inner.token_update.write().map_err(|_| {
+            crate::profile::msg(
+                "令牌更新锁不可用",
+                "The token update lock is unavailable",
+                "トークン更新ロックは利用できません",
+                "토큰 업데이트 잠금을 사용할 수 없습니다",
+            )
+        })?;
         if !authorized(&self.inner.token.read().unwrap()) {
             return Ok(false);
         }
         let new_token = token::generate();
-        token::save(&self.inner.paths.token, &new_token)
-            .map_err(|_| "保存令牌失败，原令牌仍有效".to_string())?;
+        token::save(&self.inner.paths.token, &new_token).map_err(|_| {
+            crate::profile::msg(
+                "保存令牌失败，原令牌仍有效",
+                "Saving the token failed; the original token is still valid",
+                "トークンの保存に失敗しました。元のトークンは引き続き有効です",
+                "토큰 저장에 실패했습니다. 원래 토큰은 계속 유효합니다",
+            )
+        })?;
         self.inner.audit.protect_secret(&new_token);
         *self.inner.token.write().unwrap() = new_token;
         Ok(true)
@@ -501,6 +527,9 @@ impl ApiState {
 
     fn hit(&self, authed: bool) {
         self.inner.stats.hit(authed, true);
+    }
+    fn hit_public(&self) {
+        self.inner.stats.hit_public(true);
     }
 }
 
@@ -687,9 +716,12 @@ fn record_response(
             .query()
             .is_some_and(|q| q.split('&').any(|pair| pair == "compact=1"));
     let is_agent_health = endpoint == "/agent/v1/health";
-    if is_agent_health || is_compact_legacy_health {
+    let is_root_status = endpoint == "/";
+    if is_agent_health || is_compact_legacy_health || is_root_status {
         let probe_key = if is_compact_legacy_health {
             Some("__legacy_compact__".to_owned())
+        } else if is_root_status {
+            Some(format!("__root_{}__", parts.method.as_str()))
         } else if token_id.is_some() {
             token_id.clone()
         } else if authed {
@@ -801,6 +833,7 @@ pub fn router(state: ApiState) -> Router {
         .with_state(state.as_agent());
     let approval = remote_approval_api::router(state.clone());
     Router::new()
+        .route("/", get(root_status))
         .route("/api/health", get(health))
         .route("/api/list", get(list))
         .route("/api/read", get(read))
@@ -839,6 +872,53 @@ pub async fn serve_listener(
 }
 
 // ---------- GET ----------
+
+/// 根路径最小连通状态响应：供 Muse 安全卡片等客户端在提交凭证前探测服务可达性，
+/// 仅返回无敏感字段的极简状态（不暴露版本号、目录或令牌信息），且受未鉴权限流约束。
+async fn root_status(State(s): State<ApiState>, req: Request) -> Response {
+    let (parts, _) = req.into_parts();
+    blocking_response(s.inner.control_jobs.clone(), move || {
+        root_status_sync(s, parts)
+    })
+    .await
+}
+
+fn root_status_sync(s: ApiState, parts: axum::http::request::Parts) -> Response {
+    if !allow_unauth(&s, &client_of(&parts)) {
+        s.hit(false);
+        let mut response = respond(
+            &s,
+            &parts,
+            429,
+            json!({"error": "rate limit exceeded"}),
+            false,
+            None,
+            None,
+            None,
+        );
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-store"),
+        );
+        return response;
+    }
+    s.hit_public();
+    let mut response = respond(
+        &s,
+        &parts,
+        200,
+        json!({"ok": true}),
+        false,
+        None,
+        None,
+        None,
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response
+}
 
 async fn health(State(s): State<ApiState>, req: Request) -> Response {
     let (parts, _) = req.into_parts();
@@ -2972,6 +3052,7 @@ mod tests {
         let cfg = BridgeConfig {
             port: 0,
             exec_concurrency_limit: crate::core::config::DEFAULT_EXEC_CONCURRENCY_LIMIT,
+            exec_memory_limit_mb: None,
             read_only,
             roots,
         };
@@ -3058,6 +3139,181 @@ mod tests {
         e.state.set_legacy_api_enabled(true);
         let (code, _, _) = call(&e.app, "GET", "/api/health", Some(&e.token), "").await;
         assert_eq!(code, 200);
+    }
+
+    #[tokio::test]
+    async fn root_status_returns_minimal_non_sensitive_ok_and_enforces_rate_limit() {
+        let mut opts = default_opts();
+        opts.rate_limit = 3;
+        let e = setup(false, opts);
+        e.state.set_legacy_api_enabled(false);
+
+        // 1. 默认关闭旧版 /api 时，无鉴权 GET / 返回 200 极简状态，且不泄露版本、路径或令牌信息。
+        let res = e
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let bytes = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body, json!({"ok": true}));
+        assert!(body.get("version").is_none());
+        assert!(body.get("roots").is_none());
+
+        // 2. HEAD / 同样返回 200 与空响应体（带 no-store），且即使携带任意 Authorization 头也不泄露校验结果。
+        let head = e
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("HEAD")
+                    .uri("/")
+                    .header(header::AUTHORIZATION, "Bearer not-a-real-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(
+            head.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let head_bytes = axum::body::to_bytes(head.into_body(), 4096).await.unwrap();
+        assert!(head_bytes.is_empty());
+
+        // 3. 非 GET/HEAD 方法（如 POST /）仍走未找到/不允许回退，保持既有封闭面。
+        let (post_code, post_body, _) = call(&e.app, "POST", "/", None, "{}").await;
+        assert_eq!(post_code, 404);
+        assert_eq!(post_body["error"], "not found");
+
+        // 4. 达到未鉴权限流上限后，GET / 返回 429 并附带 no-store，防止匿名探测绕过限流。
+        let limited = e
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            limited
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+
+        // 5. 统计保持一致：2 次 200 公开探测不计入文件活动，也不误记为鉴权失败。
+        let stats = e.state.stats_snapshot();
+        assert_eq!(stats["total"], 4);
+        assert_eq!(stats["completed"], 4);
+        assert_eq!(stats["authed"], 0);
+        assert_eq!(stats["auth_failures"], 2);
+        assert_eq!(stats["file_activity"]["total"], 0);
+    }
+
+    #[tokio::test]
+    async fn root_status_deduplicates_consecutive_200_audits_but_records_first_and_recovery() {
+        let mut opts = default_opts();
+        opts.rate_limit = 10;
+        let e = setup(false, opts);
+        e.state.set_legacy_api_enabled(false);
+
+        let root_audit_entries = || -> Vec<Value> {
+            e.state
+                .audit()
+                .recent(None, 50)
+                .entries
+                .into_iter()
+                .filter_map(|r| serde_json::from_str::<Value>(&r.text).ok())
+                .filter(|v| v["endpoint"] == "/")
+                .collect()
+        };
+
+        // 连续 3 次 GET / 200 只写 1 条审计记录，避免外部监控持续刷屏日志。
+        for _ in 0..3 {
+            let res = e
+                .app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri("/")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+        }
+        let after_gets = root_audit_entries();
+        assert_eq!(after_gets.len(), 1);
+        assert_eq!(after_gets[0]["method"], "GET");
+        assert_eq!(after_gets[0]["code"], 200);
+
+        // 首次 HEAD / 200 独立记录 1 条，连续重复同样去重。
+        for _ in 0..2 {
+            let res = e
+                .app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("HEAD")
+                        .uri("/")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+        }
+        assert_eq!(root_audit_entries().len(), 2);
+
+        // 出现非 200（如 POST / -> 404）会记入审计并重置去重状态，后续恢复的 GET / 200 会重新记 1 条。
+        let (post_code, _, _) = call(&e.app, "POST", "/", None, "{}").await;
+        assert_eq!(post_code, 404);
+        let res = e
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let entries = root_audit_entries();
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[2]["method"], "POST");
+        assert_eq!(entries[2]["code"], 404);
+        assert_eq!(entries[3]["method"], "GET");
+        assert_eq!(entries[3]["code"], 200);
     }
 
     #[tokio::test]

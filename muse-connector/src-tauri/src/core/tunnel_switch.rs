@@ -385,7 +385,7 @@ impl ConnectionSwitchRuntime {
             exposure_change,
             address_will_change,
             expires_in_sec: SWITCH_CONFIRM_TTL_SECS,
-            message: "Awaiting local confirmation on MuseLink desktop. Current connection remains active until confirmed.",
+            message: "Awaiting local confirmation on ShandianLink desktop. Current connection remains active until confirmed.",
         })
     }
 
@@ -578,14 +578,14 @@ pub(crate) fn provider_descriptor(
 pub(crate) fn cloudflare_setup_guidance(cloudflared_cli_ready: bool) -> Value {
     json!({
         "error": "cloudflare_not_configured",
-        "message": "Cloudflare Named Tunnel is not configured on this computer. Guide the user to configure it locally in MuseLink (Connection tab); never ask the user to send Cloudflare credentials or tokens in chat.",
+        "message": "Cloudflare Named Tunnel is not configured on this computer. Guide the user to configure it locally in ShandianLink (Connection tab); never ask the user to send Cloudflare credentials or tokens in chat.",
         "cloudflared_cli_ready": cloudflared_cli_ready,
         "manual_setup_required": true,
         "steps": [
             "Install cloudflared on this computer if it is not installed yet.",
-            "Open MuseLink -> Connection -> Connection method, and choose Cloudflare Named Tunnel.",
-            "Use the local Named Tunnel wizard in MuseLink to authorize in the browser (cloudflared tunnel login), choose or create a tunnel, enter your hostname, and bind DNS.",
-            "Click Apply and Switch locally in MuseLink, then update the Custom Connector HTTPS base URL in Muse."
+            "Open ShandianLink -> Connection -> Connection method, and choose Cloudflare Named Tunnel.",
+            "Use the local Named Tunnel wizard in ShandianLink to authorize in the browser (cloudflared tunnel login), choose or create a tunnel, enter your hostname, and bind DNS.",
+            "Click Apply and Switch locally in ShandianLink, then update the Custom Connector HTTPS base URL in Muse."
         ]
     })
 }

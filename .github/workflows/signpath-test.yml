@@ -124,7 +124,7 @@ jobs:
           $signedDir = Join-Path $work "signed"
           $outDir = Join-Path $work "out"
           $null = New-Item -ItemType Directory -Force -Path $unsignedDir, $outDir
-          $installer = Join-Path $unsignedDir "MuseLink-$version-windows-x64-setup.exe"
+          $installer = Join-Path $unsignedDir "ShandianLink-$version-windows-x64-setup.exe"
           & ./muse-connector/scripts/package-portable.ps1 `
             -ConnectorExe "muse-connector/src-tauri/target/release/muse-connector.exe" `
             -Destination $portableDir `
@@ -168,7 +168,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $version = "${{ steps.cfg.outputs.version }}"
           $policy = "${{ steps.cfg.outputs.policy }}"
-          $expectedName = "MuseLink-$version-windows-x64-setup.exe"
+          $expectedName = "ShandianLink-$version-windows-x64-setup.exe"
           $signedDir = "${{ steps.pack.outputs.signed_dir }}"
           $outDir = "${{ steps.pack.outputs.out_dir }}"
           $finalInstaller = Join-Path $outDir $expectedName

@@ -36,6 +36,14 @@ export default function About({
     }
   };
 
+  const openInvoX = async () => {
+    try {
+      await openUrl(invoXUrl);
+    } catch {
+      onError(t("无法打开外部链接，请稍后重试。"));
+    }
+  };
+
   const installing = phase === "downloading" || phase === "verifying" || phase === "installing";
   const showUpdatePanel = Boolean(
     (result?.available && result.version)
@@ -61,7 +69,7 @@ export default function About({
           <div className="flex min-w-0 items-center gap-3">
             <img src={appIcon} alt="" width={48} height={48} className="size-12 shrink-0" />
             <div className="min-w-0">
-              <CardTitle id="about-title">{t("闪电云连接器")}</CardTitle>
+              <CardTitle id="about-title">{t("ShandianLink")}</CardTitle>
               <CardDescription>{t("版本 v{0}", version)}</CardDescription>
             </div>
           </div>
@@ -147,7 +155,30 @@ export default function About({
 
       <Separator />
       <CardFooter className="bg-muted px-6 py-4">
-        <p>{t("如果 闪电云连接器帮到了你，欢迎在 GitHub 点个 Star :)")}</p>
+        <p>
+          {(() => {
+            const template = t("如果 ShandianLink 帮到了你，欢迎在 GitHub 点个 Star，也可关注 {0} 获取更多更新动态 :)");
+            const [before, after] = template.split("{0}");
+            return (
+              <>
+                {before}
+                <a
+                  href={invoXUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="cursor-pointer text-link-accent underline underline-offset-2 transition-opacity hover:opacity-85"
+                  onClick={(event) => {
+                    event.preventDefault();
+                    void openInvoX();
+                  }}
+                >
+                  Invo
+                </a>
+                {after}
+              </>
+            );
+          })()}
+        </p>
       </CardFooter>
     </Card>
   );

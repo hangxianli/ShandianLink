@@ -529,6 +529,7 @@ pub(crate) struct ExecRuntime {
     enabled: RwLock<bool>,
     approval_ttl_secs: AtomicU64,
     exec_concurrency_limit: AtomicUsize,
+    exec_memory_limit_mb: RwLock<Option<u64>>,
     state: Mutex<State>,
     audit: OnceLock<AuditHandle>,
     notifier: OnceLock<Arc<dyn Fn(ApprovalEvent) + Send + Sync>>,
@@ -604,6 +605,7 @@ impl ExecRuntime {
             enabled: RwLock::new(initial_enabled),
             approval_ttl_secs: AtomicU64::new(APPROVAL_TTL_LOCAL_SECS),
             exec_concurrency_limit: AtomicUsize::new(DEFAULT_EXEC_CONCURRENCY_LIMIT),
+            exec_memory_limit_mb: RwLock::new(None),
             state: Mutex::new(State::default()),
             audit: OnceLock::new(),
             notifier: OnceLock::new(),
@@ -635,6 +637,14 @@ impl ExecRuntime {
 
     pub(crate) fn exec_concurrency_limit(&self) -> usize {
         self.exec_concurrency_limit.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_exec_memory_limit_mb(&self, limit_mb: Option<u64>) {
+        *self.exec_memory_limit_mb.write().unwrap() = limit_mb;
+    }
+
+    pub(crate) fn exec_memory_limit_mb(&self) -> Option<u64> {
+        *self.exec_memory_limit_mb.read().unwrap()
     }
 
     pub(crate) fn subscribe_events(&self) -> tokio::sync::watch::Receiver<u64> {
@@ -865,16 +875,36 @@ impl ExecRuntime {
         actor: ApprovalActor,
     ) -> Result<TimedGrantView, String> {
         if !cfg!(windows) || !self.is_enabled() {
-            return Err("请先开启本机命令执行能力".into());
+            return Err(crate::profile::msg(
+                "请先开启本机命令执行能力",
+                "Enable local command execution first",
+                "先にローカルコマンドの実行を有効にしてください",
+                "먼저 로컬 명령 실행을 활성화하세요",
+            ));
         }
         if !(MIN_TIMED_GRANT_SECS..=MAX_TIMED_GRANT_SECS).contains(&duration_sec) {
-            return Err("限时免审批时长须在 1 分钟至 24 小时之间".into());
+            return Err(crate::profile::msg(
+                "限时免审批时长须在 1 分钟至 24 小时之间",
+                "The timed approval-free duration must be between 1 minute and 24 hours",
+                "時間制限付き自動承認の期間は 1 分から 24 時間の範囲で指定してください",
+                "시간 제한 자동 승인 기간은 1분에서 24시간 사이여야 합니다",
+            ));
         }
         let Some(principal) = self.access.principal_by_id(token_id) else {
-            return Err("未找到已启用的指定 Muse 专用令牌".into());
+            return Err(crate::profile::msg(
+                "未找到已启用的指定 Muse 专用令牌",
+                "The specified enabled Muse token was not found",
+                "指定された有効な Muse トークンが見つかりませんでした",
+                "지정한 활성화된 Muse 토큰을 찾을 수 없습니다",
+            ));
         };
         if !self.access.principal_can_exec(&principal) {
-            return Err("该 Muse 令牌当前未具备命令执行权限".into());
+            return Err(crate::profile::msg(
+                "该 Muse 令牌当前未具备命令执行权限",
+                "This Muse token does not currently have command execution permission",
+                "この Muse トークンには現在コマンド実行の権限がありません",
+                "이 Muse 토큰에는 현재 명령 실행 권한이 없습니다",
+            ));
         }
         let now = Instant::now();
         let delta = Duration::from_secs(duration_sec);
@@ -1600,7 +1630,12 @@ impl ExecRuntime {
                         }
                         drop(state);
                         self.record_expired_audits(outcome.expired_approvals);
-                        return Err("当前运行中的命令数量已达上限，请稍后重试".into());
+                        return Err(crate::profile::msg(
+                            "当前运行中的命令数量已达上限，请稍后重试",
+                            "The number of running commands is at the limit; try again later",
+                            "実行中のコマンド数が上限に達しています。後でもう一度試してください",
+                            "실행 중인 명령 수가 제한에 도달했습니다. 나중에 다시 시도하세요",
+                        ));
                     }
                     if decision == ApprovalDecision::AllowSession && pending.view.allow_session {
                         state.recent_expired_sessions.retain(|(_, s)| {
@@ -1815,12 +1850,14 @@ impl ExecRuntime {
         std::thread::spawn(move || {
             let started = Instant::now();
             let job_temp = runtime.temp_root.join(&job_id);
+            let memory_limit_mb = runtime.exec_memory_limit_mb();
             let outcome = run_process(
                 &runtime.access,
                 &token_id,
                 &validated,
                 &workspace_dir,
                 &job_temp,
+                memory_limit_mb,
                 &cancel_flag,
                 Duration::from_secs(validated.timeout_sec),
             );
@@ -1967,12 +2004,14 @@ fn run_process(
     req: &ValidatedExec,
     workspace_dir: &Path,
     job_temp: &Path,
+    memory_limit_mb: Option<u64>,
     cancel: &AtomicBool,
     timeout: Duration,
 ) -> Result<ProcessOutcome, String> {
+    use super::config::BridgeConfig;
     use super::job::JobLimits;
     use super::sandbox::{
-        DEFAULT_EXEC_MAX_PROCESSES, DEFAULT_EXEC_MEMORY_BYTES, SpawnConfig, build_windows_cmdline,
+        DEFAULT_EXEC_MAX_PROCESSES, SpawnConfig, build_windows_cmdline, default_exec_memory_bytes,
         quote_windows_arg, resolve_program, spawn, strip_verbatim, system_executable,
     };
 
@@ -2079,6 +2118,19 @@ fn run_process(
         return Err("file access changed".into());
     }
     let write_workspace = !super::exec_policy::is_read_only_direct(req);
+    // 显式批准的 `unsandboxed` 任务不施加人为内存提交/进程数上限，仅保留 JobObject 的
+    // `KILL_ON_JOB_CLOSE` 以在取消、超时或退出时干净回收整棵子进程树。
+    let limits = if req.unsandboxed {
+        JobLimits::default()
+    } else {
+        JobLimits {
+            memory_bytes: BridgeConfig::resolve_exec_memory_limit_bytes(
+                memory_limit_mb,
+                default_exec_memory_bytes(),
+            ),
+            max_processes: Some(DEFAULT_EXEC_MAX_PROCESSES),
+        }
+    };
     let mut proc = match spawn(
         &SpawnConfig {
             application,
@@ -2087,10 +2139,7 @@ fn run_process(
             temp_dir: job_temp.to_path_buf(),
             sandboxed: !req.unsandboxed,
             write_workspace,
-            limits: JobLimits {
-                memory_bytes: Some(DEFAULT_EXEC_MEMORY_BYTES),
-                max_processes: Some(DEFAULT_EXEC_MAX_PROCESSES),
-            },
+            limits,
         },
         Some(cancel),
     ) {
@@ -2170,6 +2219,7 @@ fn run_process(
     _req: &ValidatedExec,
     _workspace_dir: &Path,
     _job_temp: &Path,
+    _memory_limit_mb: Option<u64>,
     _cancel: &AtomicBool,
     _timeout: Duration,
 ) -> Result<ProcessOutcome, String> {

@@ -6,6 +6,25 @@
 
 ## [Unreleased]
 
+## [v0.5.7] - 2026-12-08
+
+### 新機能
+- **Rust バックエンド全体の 4 言語ローカライズと回帰防止ガードを導入**（[#8](https://github.com/hangxianli/ShandianLink/pull/8)・[#8](https://github.com/hangxianli/ShandianLink/pull/8)・[#8](https://github.com/hangxianli/ShandianLink/pull/8)・[#8](https://github.com/hangxianli/ShandianLink/pull/8) · [@andyvandaric](https://github.com/andyvandaric)）：バックエンドのすべてのエラー文言・状態メモ・実行ログがアプリの言語設定（簡体字中国語・英語・日本語・韓国語）に完全追従するようになり、非中国語環境でのハードコードされた中国語出力を解消しました。
+  - `profile.rs` に `CURRENT_LANGUAGE`・`msg`/`msgf`/`msg_for`/`msgf_for` および 2 つの静的ガードテスト（除外リスト空の `no_hardcoded_cjk_outside_localization_calls` と、日韓スロットへの英語プレースホルダー混入を防ぐ `no_english_placeholders_in_ja_ko_slots`）を追加し、テストビルドでは `#[cfg(test)] thread_local!` によるスレッド分離で並列テスト間の競合を解消しました。
+  - 全 24 個の本番バックエンドソースファイル（`v0.5.4` で追加された `core/everything.rs` の縮退ログおよび `tunnel.rs` のポート自動リロケーションエラーを含む）の日本語・韓国語訳を漏れなく補完しました。
+
+### 不具合修正・改善
+- **Windows のコマンド実行で PyTorch / CUDA / 大規模ビルド等がメモリ上限によりクラッシュする問題とクラッシュダイアログによるハングを修正**（[#8](https://github.com/hangxianli/ShandianLink/pull/8)）（[#42](https://github.com/Aenvo/MuseLink/issues/42) · [@teddyztd](https://github.com/teddyztd) 報告）：Windows サンドボックスの JobObject メモリ・プロセス数上限を物理メモリ連動へ引き上げ、明示承認された `unsandboxed` コマンドでは人為的な上限を撤廃し、`SEM_NOGPFAULTERRORBOX` 継承によりクラッシュ時のモーダルダイアログ待機を防止しました。
+  - ハードコードされていた `2 GiB` の `JOB_OBJECT_LIMIT_JOB_MEMORY` をホスト物理メモリの 50%（`4–16 GiB` にクランプ）へ変更し、既定のプロセス上限を `64` から `256` へ拡大。ローカル `config.json` にローカル専用の `exec_memory_limit_mb` を追加しました（`0` でコミット上限無効、正値は `512 MiB–256 GiB` にクランプ）。
+  - 明示承認された `unsandboxed` ジョブは `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` のみ付与して子プロセスツリー回収を維持しつつメモリ／プロセス数上限を外し、`core/sandbox.rs` で子プロセス起動前に `SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX` を有効化しました。
+
+- **全言語で製品名を ShandianLink に統一**（[#8](https://github.com/hangxianli/ShandianLink/pull/8)）：簡体字中国語 UI の見出し・ウィンドウタイトル・システムトレイ・設定／情報画面・更新通知・リモート承認コンソールを含め、製品名を `ShandianLink` に統一しました。
+- **コピーボタンのフィードバック動作を統一**（[#8](https://github.com/hangxianli/ShandianLink/pull/8)）：「安全にトークンをコピー」「トークンをコピー」「専用トークンをコピー」「接続手順をコピー」「名前変更手順をコピー」および URL コピーボタンすべてで、クリック後にアイコンをチェックマークへ切り替え、2 秒間「トークンをコピーしました／手順をコピーしました／コピーしました」とトースト通知を表示するように統一しました。
+- **Muse セキュリティカード登録時にルート `GET /` が 404 を返して接続に失敗する不具合を修正**（[#8](https://github.com/hangxianli/ShandianLink/pull/8)）（[#41](https://github.com/Aenvo/MuseLink/issues/41) · [@KenNakanaka](https://github.com/KenNakanaka) 報告）：公開 URL のルートパス `/` に機密情報を含まない最小限の稼働応答を追加し、セキュリティカードの疎通確認を通過して `/agent/v1` のトークン検証へ進めるようにしました。
+  - `core/api.rs` のルートルーターへ `GET /`（Axum により `HEAD /` も自動対応）を追加し、旧 `/api/*` の有効・無効にかかわらず `Cache-Control: no-store` 付きで `200 {"ok":true}` を返却します。バージョン・パス・トークン状態は一切露出せず、`allow_unauth` のレート制限（超過時 `429`）を維持し、`POST /` や未定義パスは引き続き `404` とします。
+  - 公開疎通チェックは `Stats::hit_public` で計測して認証失敗数やファイル活動統計を汚染しないようにし、`health_probe_audit_states` で初回の `200` を記録しつつ連続する `200` の重複記録を抑制（エラーや再接続時にリセット）。単体テストと実 TCP ループバック契約テスト（`tests/tcp_contract.rs`）も追加しました。
+  - `lib.rs` と `service.rs` で起動時の言語初期化を前倒し（OS 言語で仮設定し、`AccessRuntime::open` より前に `desktop-state.json` の保存言語を反映）し、起動直後の構成エラーもユーザー言語で表示されるようにしました。
+
 ## [v0.5.5] - 2026-12-07
 
 ### 新機能

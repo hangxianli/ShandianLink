@@ -8,6 +8,25 @@
 
 ## [Unreleased]
 
+## [v0.5.7] - 2026-12-08
+
+### 新增功能
+- **Rust 后端全量四语本地化与防回归门禁**（[#8](https://github.com/hangxianli/ShandianLink/pull/8)，感谢 [@andyvandaric](https://github.com/andyvandaric)）：后端全部错误提示、状态说明与运行日志现跟随应用界面语言在简体中文、英文、日文、韩文间完整切换，彻底消除非中文界面下的后端中文硬编码。
+  - 在 `profile.rs` 引入 `CURRENT_LANGUAGE`、`msg`/`msgf`/`msg_for`/`msgf_for` 与两项静态守卫单测：`no_hardcoded_cjk_outside_localization_calls`（豁免列表归零）与 `no_english_placeholders_in_ja_ko_slots`（禁止日韩槽位残留英文占位）；测试构建下改用 `#[cfg(test)] thread_local!` 隔离各测试线程语言，消除并发单测串扰。
+  - 全量覆盖 24 个后端生产源文件（含 `v0.5.4` 新增的 `core/everything.rs` 降级日志与 `tunnel.rs` 端口重定位提示），补齐全部日文与韩文翻译并保持占位符顺序与脱敏边界一致。
+
+### 问题修复与体验优化
+- **修复 Windows 命令执行在重型内存场景（如 PyTorch / CUDA / 大型构建）下触发内存分配失败崩溃及崩溃弹窗阻塞任务的问题**（[#8](https://github.com/hangxianli/ShandianLink/pull/8)）（[#42](https://github.com/Aenvo/MuseLink/issues/42)，感谢 [@teddyztd](https://github.com/teddyztd) 反馈）：放宽并动态适配 Windows 沙箱 JobObject 内存提交与进程数上限，对显式批准的 `unsandboxed` 命令取消人为内存/进程数硬天花板，并为受控子进程继承静默错误模式，避免原生崩溃弹出系统对话框将任务挂死至超时。
+  - Windows 沙箱默认内存提交上限由硬编码 `2 GiB` 调整为按主机物理内存自动推导（`总物理内存 / 2`，钳位至 `4–16 GiB`），默认进程数上限由 `64` 提升至 `256`；本地 `config.json` 新增仅本机可读写的 `exec_memory_limit_mb` 可选字段（`0` 表示不设提交上限，正数钳位至 `512 MiB–256 GiB`）。
+  - 显式批准的 `unsandboxed` 命令改为仅保留 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`（确保取消、超时或退出时仍能清理整棵子进程树），不再施加 `JOB_OBJECT_LIMIT_JOB_MEMORY` 或 `JOB_OBJECT_LIMIT_ACTIVE_PROCESS`；在 `core/sandbox.rs` 启动受控子进程前启用 `SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX`，防止原生访问违规弹窗阻塞作业。
+
+- **统一全语种产品名称为 ShandianLink**（[#8](https://github.com/hangxianli/ShandianLink/pull/8)）：简体中文界面主标题、窗口标题、系统托盘、关于页、设置说明、更新通知与远程审批控制台现统一显示为 `ShandianLink`，不再出现「闪电云连接器」字样。
+- **统一复制按钮反馈交互**（[#8](https://github.com/hangxianli/ShandianLink/pull/8)）：点击「安全复制令牌」「复制令牌」「复制专用令牌」「复制接入说明」「复制改名说明」与地址复制按钮后，图标统一短暂切换为打勾并提示「令牌已复制 / 说明已复制 / 已复制」（2 秒后自动恢复），同时弹出复制成功提示。
+- **修复 Muse 安全卡片提交令牌时根路径 `GET /` 返回 404 导致接入失败的问题**（[#8](https://github.com/hangxianli/ShandianLink/pull/8)）（[#41](https://github.com/Aenvo/MuseLink/issues/41)，感谢 [@KenNakanaka](https://github.com/KenNakanaka) 反馈）：为公网入口根路径 `/` 增加不含敏感信息的最小连通状态响应，使 Muse 安全卡片的前置连通检查能够通过并顺利进入 `/agent/v1` 令牌校验。
+  - 在 `core/api.rs` 的根路由挂载 `GET /`（Axum 同时支持 `HEAD /`），独立于旧版 `/api/*` 开关返回 `200 {"ok":true}` 与 `Cache-Control: no-store`，不暴露版本号、授权路径或令牌状态，且仍受 `allow_unauth` 未鉴权限流保护（超限返回 `429`）；`POST /` 与其余未定义路径仍回退至 `404`。
+  - 公开状态探测改由 `Stats::hit_public` 单独计数（不误记为鉴权失败，也不污染文件活动统计），复用 `health_probe_audit_states` 保留首次 `200` 记录并对连续重复 `200` 去重（异常与重连后重新记录），并补充单元测试与真实 TCP 环回契约测试（`tests/tcp_contract.rs`）。
+  - 在 `lib.rs` 与 `service.rs` 提前按系统语言和 `desktop-state.json` 初始化运行语言，确保冷启动早期的配置或权限存储报错同样遵循用户语言。
+
 ## [v0.5.5] - 2026-12-07
 
 ### 新增功能
