@@ -20,6 +20,52 @@ use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 type Services = Arc<ServiceController>;
 
+const APPROVAL_NOTIFICATION_ID: i32 = 2002;
+const SWITCH_NOTIFICATION_ID: i32 = 2003;
+
+#[cfg(target_os = "macos")]
+fn send_macos_prompt_notification(
+    app: &tauri::AppHandle,
+    id: i32,
+    language: Language,
+    is_switch: bool,
+) {
+    let body = if is_switch {
+        language.text(
+            "Muse 请求切换连接方式，点击打开 ShandianLink 确认。",
+            "Muse requested a connection switch. Click to review in ShandianLink.",
+            "Muse が接続方式の切り替えを要求しました。クリックして ShandianLink で確認してください。",
+            "Muse가 연결 방식 전환을 요청했습니다. 클릭하여 ShandianLink에서 확인하세요.",
+        )
+    } else {
+        language.text(
+            "有新的命令等待审批，点击打开 ShandianLink 确认。",
+            "A command is waiting for your approval. Click to review in ShandianLink.",
+            "承認待ちのコマンドがあります。クリックして ShandianLink で確認してください。",
+            "승인 대기 중인 명령이 있습니다. 클릭하여 ShandianLink에서 확인하세요.",
+        )
+    };
+    let _ = app
+        .notification()
+        .builder()
+        .id(id)
+        .title(language.product_name())
+        .body(body)
+        .show();
+}
+
+#[cfg(target_os = "macos")]
+fn focus_main_from_notification(app: &tauri::AppHandle) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        // 若此前处于全屏 Space，先清除 CanJoinAllSpaces 让 macOS 在激活时自动切回主窗口所在桌面
+        if let Some(window) = handle.get_webview_window("main") {
+            let _ = window.set_visible_on_all_workspaces(false);
+        }
+        let _ = tray::open_main(&handle);
+    });
+}
+
 #[tauri::command]
 fn get_snapshot(
     app: tauri::AppHandle,
@@ -1264,7 +1310,10 @@ async fn test_public_connection(
             "연결 테스트는 TLS를 거치는 구성된 진입점만 사용할 수 있습니다",
         ));
     }
-    let client = public_http_client()?;
+    let is_ts_net = parsed
+        .host_str()
+        .is_some_and(|h| h.to_ascii_lowercase().ends_with(".ts.net"));
+    let client = public_http_client(is_ts_net)?;
     let agent_context = if agent.unwrap_or(false) {
         Some(state.agent_probe_context().await?)
     } else {
@@ -1294,29 +1343,43 @@ async fn test_public_connection(
             "공용 주소가 올바르지 않습니다",
         )
     })?;
-    let result: Result<(), (String, String)> = async {
+    let result: Result<(), (String, String, bool)> = async {
         let mut response = client
             .get(endpoint)
             .bearer_auth(&credential)
             .send()
             .await
             .map_err(|err| {
-                let msg = pick2(
-                    "Tailnet 请求失败，请检查 Tailscale 登录、DNS 和证书",
-                    "The tailnet request failed; check the Tailscale sign-in, DNS, and certificate",
-                    "Tailnet へのリクエストに失敗しました。Tailscale のサインイン、DNS、証明書を確認してください",
-                    "Tailnet 요청에 실패했습니다. Tailscale 로그인, DNS, 인증서를 확인하세요",
-                    "公网请求失败，请检查网络、DNS 和证书",
-                    "The public request failed; check the network, DNS, and certificate",
-                    "パブリックへのリクエストに失敗しました。ネットワーク、DNS、証明書を確認してください",
-                    "공용 요청에 실패했습니다. 네트워크, DNS, 인증서를 확인하세요",
-                );
+                let msg = if agent_context.is_some() {
+                    pick2(
+                        "本机自检未能确认 Tailnet 入口（常见于本机代理/VPN 分流或回环限制，不代表对端不可达），请直接由 Muse 实测",
+                        "Local self-check could not confirm the tailnet entry (often due to local proxy/VPN routing or loopback limits, not peer unreachability); verify directly from Muse",
+                        "ローカル自己チェックで Tailnet エントリを確認できませんでした（ローカルのプロキシ／VPN ルーティングやループバック制限によることが多く、外部から到達不能とは限りません）。Muse から直接接続して確認してください",
+                        "로컬 자가 진단으로 Tailnet 진입점을 확인하지 못했습니다(로컬 프록시/VPN 라우팅이나 루프백 제한 때문인 경우가 많으며 원격 접속 불가를 의미하지 않습니다). Muse에서 직접 연결해 확인하세요",
+                        "本机自检未能确认公网入口（常见于本机代理/VPN 或路由器不支持回流，不代表对端不可达），请直接由 Muse 实测",
+                        "Local self-check could not confirm the public entry (often due to local proxy/VPN or lack of NAT hairpinning, not peer unreachability); verify directly from Muse",
+                        "ローカル自己チェックで公開エントリを確認できませんでした（ローカルのプロキシ／VPN やルーターのヘアピン非対応によることが多く、外部から到達不能とは限りません）。Muse から直接接続して確認してください",
+                        "로컬 자가 진단으로 공용 진입점을 확인하지 못했습니다(로컬 프록시/VPN 또는 라우터 NAT 헤어핀 미지원 때문인 경우가 많으며 원격 접속 불가를 의미하지 않습니다). Muse에서 직접 연결해 확인하세요",
+                    )
+                } else {
+                    pick2(
+                        "Tailnet 请求失败，请检查 Tailscale 登录、DNS 和证书",
+                        "The tailnet request failed; check the Tailscale sign-in, DNS, and certificate",
+                        "Tailnet へのリクエストに失敗しました。Tailscale のサインイン、DNS、証明書を確認してください",
+                        "Tailnet 요청에 실패했습니다. Tailscale 로그인, DNS, 인증서를 확인하세요",
+                        "公网请求失败，请检查网络、DNS 和证书",
+                        "The public request failed; check the network, DNS, and certificate",
+                        "パブリックへのリクエストに失敗しました。ネットワーク、DNS、証明書を確認してください",
+                        "공용 요청에 실패했습니다. 네트워크, DNS, 인증서를 확인하세요",
+                    )
+                };
                 (
                     msg,
                     format!(
                         "stage=connect {}",
                         summarize_public_probe_reqwest_error(&err)
                     ),
+                    true,
                 )
             })?;
         if response.status() != reqwest::StatusCode::OK {
@@ -1333,6 +1396,7 @@ async fn test_public_connection(
             return Err((
                 msg,
                 format!("stage=status http={}", response.status().as_u16()),
+                false,
             ));
         }
         let mut bytes = Vec::new();
@@ -1354,6 +1418,7 @@ async fn test_public_connection(
                     bytes.len(),
                     summarize_public_probe_reqwest_error(&err)
                 ),
+                true,
             )
         })? {
             if bytes.len() + chunk.len() > 65536 {
@@ -1367,7 +1432,7 @@ async fn test_public_connection(
                     "パブリック応答がヘルスエンドポイントの制限を超えました",
                     "공용 응답이 상태 엔드포인트 제한을 초과했습니다",
                 );
-                return Err((msg, "stage=read payload_too_large>65536B".into()));
+                return Err((msg, "stage=read payload_too_large>65536B".into(), false));
             }
             bytes.extend_from_slice(&chunk);
         }
@@ -1385,6 +1450,7 @@ async fn test_public_connection(
             (
                 msg,
                 format!("stage=json invalid_json bytes={}", bytes.len()),
+                false,
             )
         })?;
         let matches_protocol = if agent_context.is_some() {
@@ -1406,6 +1472,7 @@ async fn test_public_connection(
             return Err((
                 msg,
                 format!("stage=protocol unexpected_payload bytes={}", bytes.len()),
+                false,
             ));
         }
         Ok(())
@@ -1413,22 +1480,30 @@ async fn test_public_connection(
     .await;
     if let Some((_probe_secret, probe_guard, token_version, policy)) = agent_context {
         drop(probe_guard);
+        let inconclusive = result.as_ref().err().is_some_and(|(_, _, inc)| *inc);
         state
             .mark_agent_public_result(
                 &status,
                 token_version.as_deref(),
                 &policy,
                 result.is_ok(),
-                result.as_ref().err().map(|(_, detail)| detail.as_str()),
+                inconclusive,
+                result.as_ref().err().map(|(_, detail, _)| detail.as_str()),
             )
             .await?;
-        return result
-            .map(|()| {
-                json!({
-                    "message": pick2("Muse 专用令牌的 Tailnet 验证通过", "The Muse token passed tailnet verification", "Muse 専用トークンの Tailnet 検証に合格しました", "Muse 전용 토큰이 Tailnet 검증을 통과했습니다", "Muse 专用令牌的公网验证通过", "The Muse token passed public verification", "Muse 専用トークンのパブリック検証に合格しました", "Muse 전용 토큰이 공용 검증을 통과했습니다")
-                })
-            })
-            .map_err(|(msg, _)| msg.to_owned());
+        return match result {
+            Ok(()) => Ok(json!({
+                "verified": true,
+                "inconclusive": false,
+                "message": pick2("Muse 专用令牌的 Tailnet 验证通过", "The Muse token passed tailnet verification", "Muse 専用トークンの Tailnet 検証に合格しました", "Muse 전용 토큰이 Tailnet 검증을 통과했습니다", "Muse 专用令牌的公网验证通过", "The Muse token passed public verification", "Muse 専用トークンのパブリック検証に合格しました", "Muse 전용 토큰이 공용 검증을 통과했습니다")
+            })),
+            Err((msg, _, true)) => Ok(json!({
+                "verified": false,
+                "inconclusive": true,
+                "message": msg
+            })),
+            Err((msg, _, false)) => Err(msg),
+        };
     }
     match result {
         Ok(()) => {
@@ -1448,10 +1523,12 @@ async fn test_public_connection(
                 ),
             );
             Ok(json!({
+                "verified": true,
+                "inconclusive": false,
                 "message": pick2("Tailnet 健康接口验证通过，尚未代替 Muse 读写验收", "The tailnet health endpoint passed verification; this does not replace Muse read/write acceptance", "Tailnet ヘルスエンドポイントの検証に合格しましたが、Muse の読み書き受け入れに代わるものではありません", "Tailnet 상태 엔드포인트 검증을 통과했지만, Muse 읽기/쓰기 승인을 대체하지는 않습니다", "公网健康接口验证通过，尚未代替 Muse 读写验收", "The public health endpoint passed verification; this does not replace Muse read/write acceptance", "パブリックヘルスエンドポイントの検証に合格しましたが、Muse の読み書き受け入れに代わるものではありません", "공용 상태 엔드포인트 검증을 통과했지만, Muse 읽기/쓰기 승인을 대체하지는 않습니다")
             }))
         }
-        Err((msg, detail)) => {
+        Err((msg, detail, _)) => {
             state.logs.runtime_event(
                 core::audit::RuntimeLogCategory::Health,
                 "warning",
@@ -1464,7 +1541,7 @@ async fn test_public_connection(
                 ),
             );
             state.mark_public_result(&status, false, &msg)?;
-            Err(msg.into())
+            Err(msg)
         }
     }
 }
@@ -1501,29 +1578,32 @@ fn summarize_public_probe_reqwest_error(err: &reqwest::Error) -> String {
     }
     parts.join(" ")
 }
-fn public_http_client() -> Result<reqwest::Client, String> {
+fn public_http_client(no_proxy: bool) -> Result<reqwest::Client, String> {
     // reqwest's rustls-no-provider requires an explicit process provider even
     // when ring was already enabled transitively by the updater dependency.
     let _ = rustls::crypto::ring::default_provider().install_default();
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|_| {
-            profile::msg(
-                "无法初始化 TLS 客户端",
-                "Could not initialize the TLS client",
-                "TLS クライアントを初期化できませんでした",
-                "TLS 클라이언트를 초기화하지 못했습니다",
-            )
-        })
+        .timeout(Duration::from_secs(15));
+    if no_proxy {
+        builder = builder.no_proxy();
+    }
+    builder.build().map_err(|_| {
+        profile::msg(
+            "无法初始化 TLS 客户端",
+            "Could not initialize the TLS client",
+            "TLS クライアントを初期化できませんでした",
+            "TLS 클라이언트를 초기화하지 못했습니다",
+        )
+    })
 }
 #[cfg(test)]
 mod updater_tests {
     use super::*;
     #[test]
     fn public_tls_client_constructs_without_first_checking_updates() {
-        assert!(public_http_client().is_ok());
+        assert!(public_http_client(false).is_ok());
+        assert!(public_http_client(true).is_ok());
         assert!(rustls::crypto::CryptoProvider::get_default().is_some());
     }
 
@@ -1633,6 +1713,8 @@ pub fn run() {
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let _ = window.set_always_on_top(false);
+                #[cfg(target_os = "macos")]
+                let _ = window.set_visible_on_all_workspaces(false);
                 let close_to_tray = window
                     .try_state::<Services>()
                     .is_none_or(|state| state.desktop_state().close_to_tray);
@@ -1653,12 +1735,33 @@ pub fn run() {
             let _ = app.notification().on_action({
                 let handle = app.handle().clone();
                 move |performed| {
-                    if performed
-                        .notification()
-                        .is_some_and(|n| n.id() == updater::UPDATE_NOTIFICATION_ID)
-                        || performed.action_id() == "tap"
-                    {
+                    let notif_id = performed.notification().map(|n| n.id());
+                    if matches!(
+                        notif_id,
+                        Some(APPROVAL_NOTIFICATION_ID | SWITCH_NOTIFICATION_ID)
+                    ) {
+                        #[cfg(target_os = "macos")]
+                        focus_main_from_notification(&handle);
+                        #[cfg(not(target_os = "macos"))]
+                        tray::show_main(&handle);
+                        return;
+                    }
+                    if notif_id == Some(updater::UPDATE_NOTIFICATION_ID) {
                         updater::open_update_prompt(&handle);
+                        return;
+                    }
+                    if performed.action_id() == "tap" {
+                        let has_prompt = handle.try_state::<Services>().is_some_and(|svc| {
+                            svc.pending_approval_count() > 0 || svc.has_pending_connection_switch()
+                        });
+                        if has_prompt {
+                            #[cfg(target_os = "macos")]
+                            focus_main_from_notification(&handle);
+                            #[cfg(not(target_os = "macos"))]
+                            tray::show_main(&handle);
+                        } else {
+                            updater::open_update_prompt(&handle);
+                        }
                     }
                 }
             });
@@ -1721,6 +1824,11 @@ pub fn run() {
                                 .get_webview_window("main")
                                 .and_then(|w| w.is_visible().ok())
                                 .unwrap_or(false);
+                            #[cfg(target_os = "macos")]
+                            let was_focused = main_handle
+                                .get_webview_window("main")
+                                .and_then(|w| w.is_focused().ok())
+                                .unwrap_or(false);
                             match event {
                                 ApprovalEvent::Requested => {
                                     if events.should_popup_local_desktop() {
@@ -1728,7 +1836,10 @@ pub fn run() {
                                             auto_shown.store(true, Ordering::Release);
                                         }
                                         if let Ok(window) = tray::open_main(&main_handle) {
-                                            // Windows 后台窗口调用 SetForegroundWindow 会被系统拦截，临时置顶才能立即弹出到当前视口上方
+                                            // Windows 后台窗口调用 SetForegroundWindow 会被系统拦截，临时置顶才能立即弹出到当前视口上方；
+                                            // macOS 同步临时允许跨 Space 显示，确保用户切到其他桌面空间时审批窗仍能立刻浮现。
+                                            #[cfg(target_os = "macos")]
+                                            let _ = window.set_visible_on_all_workspaces(true);
                                             let _ = window.set_always_on_top(true);
                                             approval_topmost.store(true, Ordering::Release);
                                             let _ = window.request_user_attention(Some(
@@ -1737,6 +1848,17 @@ pub fn run() {
                                             let _ = window.set_focus();
                                             let _ =
                                                 window.emit("bridge-snapshot", events.snapshot());
+                                        }
+                                        // macOS 全屏应用 Space 会隔离其他应用的普通 NSWindow，未聚焦时补发系统通知横幅
+                                        // 确保用户即便在全屏应用中也能收到右上角提醒，点击横幅即可直达审批弹窗。
+                                        #[cfg(target_os = "macos")]
+                                        if !was_focused {
+                                            send_macos_prompt_notification(
+                                                &main_handle,
+                                                APPROVAL_NOTIFICATION_ID,
+                                                events.desktop_state().language,
+                                                false,
+                                            );
                                         }
                                     } else if let Some(window) =
                                         main_handle.get_webview_window("main")
@@ -1752,12 +1874,16 @@ pub fn run() {
                                         if !has_local_prompt(&events) {
                                             if approval_topmost.swap(false, Ordering::AcqRel) {
                                                 let _ = window.set_always_on_top(false);
+                                                #[cfg(target_os = "macos")]
+                                                let _ = window.set_visible_on_all_workspaces(false);
                                                 let _ = window.request_user_attention(None);
                                             }
                                             if auto_shown.swap(false, Ordering::AcqRel)
                                                 && window.hide().is_ok()
                                             {
                                                 let _ = window.emit("desktop-visibility", false);
+                                                #[cfg(target_os = "macos")]
+                                                let _ = main_handle.hide();
                                             }
                                         }
                                     }
@@ -1790,12 +1916,19 @@ pub fn run() {
                                 .get_webview_window("main")
                                 .and_then(|w| w.is_visible().ok())
                                 .unwrap_or(false);
+                            #[cfg(target_os = "macos")]
+                            let was_focused = main_handle
+                                .get_webview_window("main")
+                                .and_then(|w| w.is_focused().ok())
+                                .unwrap_or(false);
                             match event {
                                 SwitchPromptEvent::Requested => {
                                     if !visible {
                                         auto_shown.store(true, Ordering::Release);
                                     }
                                     if let Ok(window) = tray::open_main(&main_handle) {
+                                        #[cfg(target_os = "macos")]
+                                        let _ = window.set_visible_on_all_workspaces(true);
                                         let _ = window.set_always_on_top(true);
                                         approval_topmost.store(true, Ordering::Release);
                                         let _ = window.request_user_attention(Some(
@@ -1803,6 +1936,15 @@ pub fn run() {
                                         ));
                                         let _ = window.set_focus();
                                         let _ = window.emit("bridge-snapshot", events.snapshot());
+                                    }
+                                    #[cfg(target_os = "macos")]
+                                    if !was_focused {
+                                        send_macos_prompt_notification(
+                                            &main_handle,
+                                            SWITCH_NOTIFICATION_ID,
+                                            events.desktop_state().language,
+                                            true,
+                                        );
                                     }
                                     tray::refresh(&main_handle);
                                 }
@@ -1812,12 +1954,16 @@ pub fn run() {
                                         if !has_local_prompt(&events) {
                                             if approval_topmost.swap(false, Ordering::AcqRel) {
                                                 let _ = window.set_always_on_top(false);
+                                                #[cfg(target_os = "macos")]
+                                                let _ = window.set_visible_on_all_workspaces(false);
                                                 let _ = window.request_user_attention(None);
                                             }
                                             if auto_shown.swap(false, Ordering::AcqRel)
                                                 && window.hide().is_ok()
                                             {
                                                 let _ = window.emit("desktop-visibility", false);
+                                                #[cfg(target_os = "macos")]
+                                                let _ = main_handle.hide();
                                             }
                                         }
                                     }
@@ -1913,6 +2059,17 @@ pub fn run() {
             "데스크톱 앱 초기화에 실패했습니다",
         ));
     application.run(move |app, event| {
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Reopen {
+            has_visible_windows,
+            ..
+        } = event
+            && (!has_visible_windows
+                || controller.pending_approval_count() > 0
+                || controller.has_pending_connection_switch())
+        {
+            focus_main_from_notification(app);
+        }
         if let tauri::RunEvent::ExitRequested { api, .. } = event {
             if !controller.exiting.swap(true, Ordering::SeqCst) {
                 api.prevent_exit();

@@ -6,6 +6,31 @@
 
 ## [Unreleased]
 
+## [v0.6.1] - 2026-12-09
+
+### 新機能
+- **macOS の書き込み制限付きサンドボックス実行とクロスデバイス リモート承認に対応**（[#9](https://github.com/hangxianli/ShandianLink/pull/9)）：Windows に加え macOS でも、制御されたコマンド実行（`direct`/`zsh`/`bash`/`sh`）、ローカル承認ダイアログ、4 時間プロジェクトセッション、段階別自動承認、および `/approval` クロスデバイス リモート承認コンソールを完全サポートしました。
+  - `core/sandbox` を共通抽象と 2 プラットフォーム別バックエンド（`windows.rs` / `unix_process.rs` / `macos.rs`）へ分割。macOS は内蔵 `/usr/bin/sandbox-exec`（Seatbelt）の軽量プローブ後に書き込み制限プロファイルを動的生成し、作業ディレクトリとジョブ専用一時ディレクトリ以外の書き込みを既定拒否、`.git/hooks` 書き込み禁止および `.git` リネーム／削除回避の阻止、`LaunchAgents`/`LaunchDaemons` 保護、`~/.muse-bridge`・`~/.ssh`・`~/Library/Keychains` 等の読み書き遮蔽、ならびに `TMPDIR` 中間祖先ディレクトリへの `file-read-metadata` のみ許可を実装。いずれのプラットフォームでもサンドボックス利用不可時はフェイルクローズで拒否します。
+  - `unix_process.rs` に独立プロセスグループ単位の子プロセスツリー回収（`setsid`/`setpgid` + `killpg` `SIGTERM → SIGKILL` + `RLIMIT_CORE=0`）および Finder / Dock 起動の macOS アプリ向け `PATH` 補完（`/opt/homebrew/bin`・`/usr/local/bin`・`~/.cargo/bin` 等）を追加。`exec_policy.rs` に `sh`/`bash`/`zsh` および Unix・macOS の権限昇格／システム管理（`launchctl`・`security`・`spctl`・`sandbox-exec`・`osascript` 等）・ダウンロード即実行・難読化・強制削除・機密パス（`Library/Keychains`・`LaunchAgents`・`.git/hooks`）ルールを拡張し、`lib.rs` に macOS 承認・接続切替ダイアログの一時的スペース横断表示、非フォーカス時（フルスクリーンアプリ上を含む）のシステム通知バナーとクリック復帰、自動非表示後のフォーカス返還および Dock クリック復元を追加。UI・リモート承認コンソール・4 言語の接続手順およびドキュメントも同期しました。
+
+### 不具合修正・改善
+- **サンドボックスでマルチプロセスツールが拒否された際の診断ヒントと接続手順の境界説明を追加**（[#9](https://github.com/hangxianli/ShandianLink/pull/9)）：サンドボックスの隔離強度を緩めることなく、外部ドライバーや子プロセス起動でアクセス拒否終了した場合に `"unsandboxed": true` での再実行を促す `sandbox_hint` を返し、4 言語の接続手順と README よくある質問にも明記しました。
+  - `core/exec_runtime.rs` の `ExecJobView` に任意フィールド `sandbox_hint` を追加し、サンドボックス実行が非 0 終了かつアクセス拒否＋子プロセス／ドライバー起動の特徴（Playwright の `WinError 5` / `EACCES` 等）を同時に満たす場合のみ 4 言語ヒントを付与（通常の単一プロセスコマンドには影響なし）。
+  - `src/lib/agent-setup.ts` と 4 言語の `README*.md` よくある質問で、Playwright・Puppeteer・Electron 等のマルチプロセスツールはサンドボックス内で再試行せず `"unsandboxed": true` で承認後に実行する旨を追記しました。
+- **初回接続フローを改善：疎通自己チェックの強制ブロック解除、トークン接続状態と名前同期状態の分離、新規トークン画面での接続手順ボタン常時表示、ガイド完了時の自動非表示、Tailscale 同期異常の検知を追加**（[#9](https://github.com/hangxianli/ShandianLink/pull/9)）：ローカル自己チェックの接続／タイムアウト失敗は非ブロッキングの参考案内に緩和し、実際の Muse 通信を受信すると自動的に「到達確認済み」を優先表示します。トークンは初回認証リクエスト直後に「接続済み・名前未同期」へ切り替わり、新規トークン画面でも「接続手順をコピー」を常に表示（条件未達時は理由を明示）。初回設定完了後は右下のガイドボタンを自動で隠し「接続」画面のボタン表記を「ガイドを閉じる」へ統一しました。さらに Tailscale の `Health` 警告を解析してコーディネーションサーバー同期異常を検知し、本機のプロキシ／VPN 見直しを案内します。
+  - `src-tauri/src/lib.rs` と `service.rs` で `.ts.net` 宛ローカル検証に `.no_proxy()` を適用し、通信／タイムアウト未確認（`agent_probe_inconclusive`）と確定的な HTTP／プロトコル異常を分離。実 Muse トークンによる初回認証時に `agent_peer_verified_at` を記録（内部ヘルスプローブは除外）して即座に `bridge-snapshot` を配信し、`setup-guide.tsx`・`connection-presentation.ts`・`overview.tsx`・`App.tsx` でゲート解除と実通信優先表示を反映しました。
+  - `src/components/agent-connection.tsx` でトークンの接続状態と Muse 名同期を分離し、新規／ローテーションダイアログの「接続手順をコピー」を条件付き非表示から常時表示（未接続・デバイス名未保存時は無効表示＋理由案内）へ変更しました。
+  - `src-tauri/src/tunnel.rs`・`service.rs`・`src/pages/connection.tsx` で `tailscale status --json` の `Health` 配列を解析して同期異常（`OutOfSync` / `tailscale_out_of_sync`）を検知・ログ出力・UI 案内し、4 言語の `README*.md` よくある質問に本機側プロキシ／VPN の切り分け項目を追加しました。
+- **Tailscale Serve のプロキシ経路トラブルシューティング案内と `exec` パラメーター説明を拡充**（[#9](https://github.com/hangxianli/ShandianLink/pull/9)）：4 言語の接続手順と README よくある質問に Tailscale Serve 向けのプロキシ経路確認順を追加し（サンドボックス／プロキシ経路誤りによる無応答切断を端末オフラインと誤認しないように改善）、`exec` の `timeout_sec` と `direct` モードのプログラム名制約を明記しました。
+  - `src/lib/agent-setup.ts` の 4 言語 `tailnetOnly` 案内に環境非依存の確認順（`.ts.net` 向け Tailnet プロキシ経路 → 同一 Tailnet・MagicDNS／HTTPS Certificates → 一時的な Funnel 切替）を追加し、`POST /agent/v1/exec` の説明へ任意の `timeout_sec`（既定 60 秒・最大 300 秒）と `direct` モードの `program` がパス区切り（`/`、`\`、`:`）不可である旨を追記しました。
+  - 4 言語の `README*.md` よくある質問に、Tailscale Serve で本機は正常表示なのに Muse から無応答切断される場合の切り分け項目を追加しました。
+
+- **Windows 書き込み制限付きサンドボックスの `.git/hooks`・`.git` 保護を強化し、リモート承認の非 0 終了表示と Windows コマンド出力の文字化けを修正**（[#9](https://github.com/hangxianli/ShandianLink/pull/9)）：Windows サンドボックスでも macOS と同様に `.git/hooks`・`.git/config` への書き込み・削除および `.git` リネーム回避を遮断し、リモート承認コンソールで非 0 終了コードが緑色の「成功」表示になる不具合と非 UTF-8 の Windows 出力文字化けを解消しました。
+  - `core/sandbox/windows.rs` で `<cwd>/.git/hooks`（継承および既存子項目）と `<cwd>/.git/config` にワークスペース固有合成 SID 向けの `DENY_ACCESS` 書き込み保護を適用（ACL 高速パス経由時も無条件検証）し、子プロセス実行中は `.git`・`.git/config`・`.git/hooks` および既存 hook ファイルへ非継承・`FILE_SHARE_DELETE` なしの読み取りガードハンドルを保持して削除／リネーム回避を阻止（終了時に自動解放され通常ホストプロセスへ影響なし）。
+  - `core/remote_approval_assets/app.js` に 4 言語の非 0 終了ステータス（`異常終了` / `Exited` / `异常退出` / `비정상 종료`）と警告スタイルを追加し、`core/exec_runtime.rs` に UTF-8 優先＋Windows OEM/ANSI コードページ（`MultiByteToWideChar`）フォールバックの `decode_process_output` を導入しました。
+- **macOS で画面を下へスクロールしたり入力欄へフォーカスした後に、上部のヘッダーとナビゲーションバーが押し出されて戻らなくなる不具合を修正**（[#9](https://github.com/hangxianli/ShandianLink/pull/9)）：ルート文書とスクロールコンテナの `overflow`・`overscroll-behavior` を固定し、長いページでも上部バーが常に表示されるようにしました。
+  - `src/index.css`・`src/App.tsx`・`src/components/ui/scroll-area.tsx` で `html`/`body`/`#root`・`<main>`・`<Tabs>`・`ScrollArea` に `overflow: hidden` と `overscroll-behavior` を適用し、WKWebView のオーバースクロール連鎖や `scrollIntoView` による外側文書のスクロールを防止しました。
+
 ## [v0.5.7] - 2026-12-08
 
 ### 新機能

@@ -552,6 +552,7 @@ $blocks = @()
 
 # Top download matrix & platform instructions (Chinese primary header, consistent with previous releases).
 $blocks += @"
+## 下载文件（Windows x64 / macOS Universal）
 
 | 平台与文件 | 说明 |
 | --- | --- |
@@ -570,7 +571,7 @@ $blocks += @"
 >      ``````bash
 >      xattr -dr com.apple.quarantine /Applications/ShandianLink.app
 >      ``````
-> - 沙箱命令执行（``exec``）目前仅支持 Windows；macOS 支持完整文件 API（搜索 / 列表 / 读取 / 写入 / 建目录）及 Tailscale / Cloudflare 隧道。
+> - Windows 与 macOS 两端现均完整支持文件 API、写受限沙箱命令执行（``exec``）、跨设备远程审批（``/approval``）及 Tailscale / Cloudflare 隧道（macOS 使用系统内置 Seatbelt）。
 
 Windows 版本需要 WebView2；由于未进行商业代码签名，Windows 可能提示未知发布者。
 "@

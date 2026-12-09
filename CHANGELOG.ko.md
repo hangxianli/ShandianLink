@@ -8,6 +8,31 @@
 
 ## [Unreleased]
 
+## [v0.6.1] - 2026-12-09
+
+### 추가됨
+- **macOS 쓰기 제한 샌드박스 명령 실행과 크로스 디바이스 원격 승인 지원**([#9](https://github.com/hangxianli/ShandianLink/pull/9)): Windows에 이어 macOS에서도 제어된 명령 실행(macOS: `direct`/`zsh`/`bash`/`sh`), 로컬 승인 창, 4시간 프로젝트 세션, 단계별 시간 제한 자동 승인 및 `/approval` 크로스 디바이스 원격 승인 콘솔을 완전히 지원합니다.
+  - `core/sandbox`를 공용 추상화 계층과 2개 플랫폼 백엔드(`windows.rs`, `unix_process.rs`, `macos.rs`)로 분리했습니다. macOS는 내장 `/usr/bin/sandbox-exec`(Seatbelt) 가용성을 경량 프로브로 확인한 뒤 쓰기 제한 프로필을 동적 생성하여 작업 공간·작업별 임시 디렉터리 외 쓰기를 기본 거부하고, `.git/hooks` 쓰기 차단 및 `.git` 이름 변경/삭제 우회 방지, `LaunchAgents`/`LaunchDaemons` 보호, `~/.muse-bridge`·`~/.ssh`·`~/Library/Keychains` 등 읽기/쓰기 차단을 적용하며 `TMPDIR` 중간 상위 디렉터리에는 `file-read-metadata`만 허용합니다. 어떤 플랫폼에서도 샌드박스를 사용할 수 없으면 fail-closed로 거부합니다.
+  - `unix_process.rs`에 독립 프로세스 그룹 기반 하위 프로세스 트리 정리(`setsid`/`setpgid` + `killpg` `SIGTERM → SIGKILL` + `RLIMIT_CORE=0`)와 Finder/Dock에서 실행된 macOS 앱용 `PATH` 보완(`/opt/homebrew/bin`, `/usr/local/bin`, `~/.cargo/bin` 등)을 추가했습니다. `exec_policy.rs`에 `sh`/`bash`/`zsh` 모드 및 Unix/macOS 권한 상승·시스템 관리(`launchctl`, `security`, `spctl`, `sandbox-exec`, `osascript` 등)·다운로드 즉시 실행·난독화·강제 삭제·민감 경로(`Library/Keychains`, `LaunchAgents`, `.git/hooks`) 규칙을 확장하고, `lib.rs`에 macOS 승인·연결 전환 창의 전체 Space 임시 표시, 비포커스 상태(전체 화면 앱 포함) 시스템 알림 배너 및 클릭 시 포커스 이동, 자동 숨김 시 이전 앱으로 포커스 반환 및 Dock 클릭 복원을 추가했으며, UI·원격 승인 콘솔·4개 언어 연결 안내 및 문서를 동기화했습니다.
+
+### 수정 및 개선
+- **샌드박스에서 멀티 프로세스 도구가 차단될 때의 진단 안내와 연결 지침 보강**([#9](https://github.com/hangxianli/ShandianLink/pull/9)): 샌드박스 격리 강도를 낮추지 않고, 외부 드라이버나 하위 프로세스 실행 중 접근 거부로 실패한 경우 `"unsandboxed": true` 전환을 안내하는 `sandbox_hint`를 반환하며 4개 언어 연결 안내와 README 자주 묻는 질문에 경계를 명시했습니다.
+  - `core/exec_runtime.rs`의 `ExecJobView`에 선택 필드 `sandbox_hint`를 추가해 샌드박스 작업이 0이 아닌 코드로 종료하고 접근 거부 및 하위 프로세스/드라이버 신호(Playwright `WinError 5` / `EACCES` 등)가 모두 감지될 때만 4개 언어 안내를 포함합니다(일반 단일 프로세스 명령에는 영향 없음).
+  - `src/lib/agent-setup.ts`와 4개 언어 `README*.md` 자주 묻는 질문에 Playwright·Puppeteer·Electron 등 멀티 프로세스 도구는 샌드박스에서 반복 재시도하지 말고 `"unsandboxed": true`로 승인 후 실행하도록 안내를 보강했습니다.
+- **첫 연결 흐름 개선: 진입점 자가 진단 차단 해제, 토큰 연결·이름 동기화 상태 분리, 새 토큰 창 연결 안내 버튼 상시 표시, 첫 설정 완료 시 가이드 자동 숨김 및 Tailscale 동기화 이상 감지 추가**([#9](https://github.com/hangxianli/ShandianLink/pull/9)): 로컬 자가 진단의 연결/시간 초과 실패를 비차단 참고 안내로 완화하고 실제 Muse 호출이 확인되면 「도달 확인됨」을 우선 표시합니다. 토큰은 첫 인증 요청 직후 「연결됨 · 이름 미동기화」로 즉시 전환되며, 새 토큰 창에서도 「연결 안내 복사」 버튼을 항상 표시하고 조건 미충족 시 사유를 안내합니다. 첫 설정 완료 후 오른쪽 하단 가이드 버튼이 자동으로 사라지며 「연결」 탭의 버튼 문구도 「가이드 닫기」로 정리했습니다. 또한 Tailscale `Health` 경고를 분석해 조정 서버 동기화 이상을 감지하고 로컬 프록시/VPN 점검 방향을 안내합니다.
+  - `src-tauri/src/lib.rs` 및 `service.rs`에서 `.ts.net` 로컬 자가 진단에 `.no_proxy()`를 적용하고 전송/시간 초과 미확인(`agent_probe_inconclusive`)과 확정적 HTTP/프로토콜 오류를 분리했으며, 실제 Muse 토큰 인증 시 `agent_peer_verified_at` 기록(내부 상태 프로브 제외) 및 첫 호출 즉시 `bridge-snapshot` 푸시를 추가하고 `setup-guide.tsx`, `connection-presentation.ts`, `overview.tsx`, `App.tsx`에 비차단 흐름과 실제 연결 우선 표시를 반영했습니다.
+  - `src/components/agent-connection.tsx`에서 토큰 연결 여부와 Muse 이름 동기화 상태를 분리하고, 토큰 생성/교체 창에서 「연결 안내 복사」 버튼이 숨겨지지 않고 비활성 상태와 선행 조건 안내를 함께 표시하도록 수정했습니다.
+  - `src-tauri/src/tunnel.rs`, `service.rs`, `src/pages/connection.tsx`에서 `tailscale status --json`의 `Health` 경고 배열을 파싱해 조정 서버 동기화 이상(`OutOfSync` / `tailscale_out_of_sync`)을 감지·로깅·안내하고, 4개 언어 `README*.md` 자주 묻는 질문에 로컬 프록시/VPN 점검 항목을 추가했습니다.
+- **Tailscale Serve 프록시 라우팅 점검 안내 및 `exec` 매개변수 설명 보강**([#9](https://github.com/hangxianli/ShandianLink/pull/9)): 4개 언어 연결 안내와 README 자주 묻는 질문에 Tailscale Serve 프록시 라우팅 점검 순서를 추가해(샌드박스/프록시 라우팅 오류로 인한 무응답 연결 종료를 기기 오프라인으로 오인하는 문제를 예방) `exec`의 `timeout_sec` 및 `direct` 모드 프로그램 이름 규칙을 명시했습니다.
+  - `src/lib/agent-setup.ts`의 4개 언어 `tailnetOnly` 안내에 환경 독립적인 점검 순서(`.ts.net`용 Tailnet 프록시 라우팅 우선 확인 → 동일 Tailnet·MagicDNS/HTTPS Certificates → 임시 Funnel 전환)를 추가하고, `POST /agent/v1/exec` 설명에 선택 필드 `timeout_sec`(기본 60초, 최대 300초)과 `direct` 모드 `program`의 경로 구분자(`/`, `\`, `:`) 금지 규칙을 보강했습니다.
+  - 4개 언어 `README*.md`의 자주 묻는 질문에 Tailscale Serve 연결 정상 표시 시 무응답 연결 종료 점검 항목을 추가했습니다.
+
+- **Windows 쓰기 제한 샌드박스 `.git/hooks`·`.git` 보호 강화, 원격 승인 비정상 종료 표시 구분 및 Windows 명령 출력 인코딩 복원**([#9](https://github.com/hangxianli/ShandianLink/pull/9)): Windows 샌드박스에서도 macOS와 동일하게 `.git/hooks`·`.git/config` 쓰기·삭제 및 `.git` 이름 변경 우회를 차단하고, 원격 승인 페이지에서 0이 아닌 종료 코드가 초록색 「성공」으로 표시되던 문제와 비 UTF-8 Windows 출력 깨짐을 수정했습니다.
+  - `core/sandbox/windows.rs`에서 `<cwd>/.git/hooks`(상속 및 기존 하위 항목)와 `<cwd>/.git/config`에 작업 공간 전용 합성 SID 대상 `DENY_ACCESS` 쓰기 보호를 적용(ACL 빠른 경로에서도 무조건 검증)하고, 자식 프로세스 실행 중 `.git`·`.git/config`·`.git/hooks` 및 기존 hook 파일에 비상속·`FILE_SHARE_DELETE` 제외 읽기 가드 핸들을 유지해 삭제/이름 변경 우회를 차단합니다(종료 시 자동 해제되어 일반 호스트 프로세스에 영향 없음).
+  - `core/remote_approval_assets/app.js`에 4개 언어 비정상 종료 상태(`비정상 종료` / `Exited` / `异常退出` / `異常終了`)와 경고 스타일을 추가하고, `core/exec_runtime.rs`에 UTF-8 우선 디코딩 후 비 UTF-8 바이트를 Windows OEM/ANSI 코드페이지(`MultiByteToWideChar`)로 변환하는 `decode_process_output`을 추가했습니다.
+- **macOS에서 아래로 스크롤하거나 입력란에 포커스한 뒤 다시 위로 올릴 때 상단 제목 표시줄과 내비게이션 탭이 가려져 돌아오지 않는 문제 수정**([#9](https://github.com/hangxianli/ShandianLink/pull/9)): 루트 문서와 스크롤 컨테이너의 `overflow` 및 `overscroll-behavior` 경계를 고정해 긴 페이지에서도 상단 영역이 항상 유지되도록 했습니다.
+  - `src/index.css`, `src/App.tsx`, `src/components/ui/scroll-area.tsx`에서 `html`/`body`/`#root`, `<main>`, `<Tabs>`, `ScrollArea`에 `overflow: hidden`과 `overscroll-behavior`를 적용해 WKWebView 오버스크롤 전파 및 `scrollIntoView`로 인한 외부 문서 스크롤을 차단했습니다.
+
 ## [v0.5.7] - 2026-12-08
 
 ### 추가됨

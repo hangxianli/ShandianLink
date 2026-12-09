@@ -1,7 +1,7 @@
 [package]
 name = "shandianlink"
-version = "0.5.7"
-description = "ShandianLink securely connects Muse to authorized local files on Windows and macOS devices with Tailnet-only/HTTPS tunnels, per-Muse folder-tree tokens, Windows write-restricted command sandboxing, and out-of-band cross-device remote approval."
+version = "0.6.1"
+description = "ShandianLink securely connects Muse to authorized local files on Windows and macOS devices via Tailnet-only Serve or encrypted HTTPS tunnels, with per-Muse folder-tree tokens, OS-handle file isolation, native write-restricted command sandboxes (Windows SID / macOS Seatbelt), and out-of-band cross-device remote approval with PIN."
 license = "MIT"
 repository = "https://github.com/hangxianli/ShandianLink"
 edition = "2024"
