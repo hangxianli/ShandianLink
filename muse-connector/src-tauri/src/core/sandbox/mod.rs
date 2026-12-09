@@ -166,7 +166,10 @@ where
     let mut vars: BTreeMap<String, (OsString, OsString)> = BTreeMap::new();
     for (k, v) in vars_iter {
         let upper = k.to_string_lossy().to_ascii_uppercase();
-        if upper.starts_with("MUSE_CONNECTOR_")
+        // 保留 MUSE_CONNECTOR_ 前缀：运行期仍识别 MUSE_CONNECTOR_DEV_HOME /
+        // MUSE_CONNECTOR_DISABLE_SPOTLIGHT / MUSE_CONNECTOR_UPDATE_* 等旧前缀
+        if upper.starts_with("SHANDIANLINK_")
+            || upper.starts_with("MUSE_CONNECTOR_")
             || upper.starts_with("MUSE_LINK_")
             || upper.contains("AGENT_TOKEN")
             || super::env_scrub::is_sensitive_env_name(&upper)
