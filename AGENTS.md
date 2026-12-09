@@ -15,6 +15,8 @@ CI 工作流 `.github/workflows/windows.yml` 使用 runner 预装的 Node 22、p
 
 | 项目 | 命令 | CI | 本机（无管理员） | 专用 Windows 环境 |
 | --- | --- | --- | --- | --- |
+| 多语言日志与 README 配对校验 | `powershell -NoProfile -ExecutionPolicy Bypass -File muse-connector/scripts/generate-release-notes.ps1 -ValidateSync` | 执行（Windows） | 执行 | — |
+| 发布源解析与英文纯净度测试 | `python muse-connector/tests/release_source.py`；`node --test muse-connector/scripts/check-en-purity.test.mjs` | 执行（Windows） | 执行 | — |
 | 前端构建 | `pnpm -C muse-connector build` | 执行 | 执行 | — |
 | 格式门禁 | `cargo fmt --manifest-path muse-connector/src-tauri/Cargo.toml --all -- --check` | 执行 | 执行 | — |
 | Rust 测试 | `cargo test --manifest-path muse-connector/src-tauri/Cargo.toml --locked` | 执行 | 执行 | — |

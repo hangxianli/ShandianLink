@@ -8,6 +8,31 @@
 
 ## [Unreleased]
 
+## [v0.6.1] - 2026-12-09
+
+### 新增功能
+- **macOS 写受限沙箱命令执行及跨设备远程审批适配**（[#9](https://github.com/hangxianli/ShandianLink/pull/9)）：macOS 现已与 Windows 一样完整支持受控命令执行（支持 `direct`/`zsh`/`bash`/`sh`）、本地审批弹窗、4 小时项目会话授权、分档限时免审批及 `/approval` 跨设备远程审批台。
+  - 将 `core/sandbox` 拆分为统一抽象层与两平台后端（`windows.rs` / `unix_process.rs` / `macos.rs`）：macOS 使用内置 `/usr/bin/sandbox-exec`（Seatbelt）动态生成写受限规则，启动前轻探针核实可用性，默认拒绝全盘写入并放行当前工作区与单任务临时目录，锁死 `.git/hooks` 不可写且禁止重命名/删除 `.git` 目录，拦截 `LaunchAgents`/`LaunchDaemons` 写入，遮蔽 `~/.muse-bridge`、`~/.ssh`、`~/Library/Keychains` 等敏感目录并对 `TMPDIR` 中间祖先目录仅放行 `file-read-metadata`；任一平台沙箱不可用时严格 fail-closed 拒绝执行。
+  - 在 `unix_process.rs` 通过独立进程组（`setsid`/`setpgid` + `killpg` `SIGTERM → SIGKILL` + `RLIMIT_CORE=0`）回收整棵孙进程树，并自动为从访达/Dock 启动的 macOS 桌面应用补全 Homebrew（`/opt/homebrew/bin`）、`/usr/local/bin`、`~/.cargo/bin` 等标准开发工具 `PATH`；在 `exec_policy.rs` 扩展 POSIX Shell（`sh`/`bash`/`zsh`）及 Unix/macOS 提权与系统管理（含 `launchctl`/`security`/`spctl`/`sandbox-exec`/`osascript`）、下载摇篮、混淆、递归强删及敏感路径（含 `Library/Keychains`/`LaunchAgents`/`.git/hooks`）风险规则；在 `lib.rs` 为 macOS 审批与通道切换弹窗补充跨 Space 临时可见、未聚焦时（含全屏应用）系统通知横幅提醒与点击直达、自动收起后交还前台焦点及 Dock 点击恢复；同步更新前端、远程审批台与四语接入说明及文档。
+
+### 问题修复与体验优化
+- **补充沙箱拦截多进程工具时的诊断引导与接入边界说明**（[#9](https://github.com/hangxianli/ShandianLink/pull/9)）：不放宽沙箱安全隔离，在沙箱任务因拉起外部驱动或子进程被拒绝访问失败时自动附带 `sandbox_hint` 引导改用 `"unsandboxed": true` 申请非沙箱执行，并同步补齐四语接入说明与 README 常见问题。
+  - 在 `core/exec_runtime.rs` 的 `ExecJobView` 新增可选字段 `sandbox_hint`，仅在沙箱命令非零退出且输出同时命中权限拒绝与子进程/驱动特征（如 Playwright `WinError 5` / `EACCES`）时返回四语切换提示，不干扰普通单进程命令。
+  - 在 `src/lib/agent-setup.ts` 与四语 `README*.md` 常见问题中明确写受限沙箱面向单进程/工作区内命令，多进程工具应显式传 `"unsandboxed": true` 经确认后在非沙箱模式运行。
+- **优化首次接入链路：解除入口自检硬门禁、拆分令牌接入与名称同步状态、常显弹窗接入说明按钮、完善指引关闭体验并增加 Tailscale 同步异常识别**（[#9](https://github.com/hangxianli/ShandianLink/pull/9)）：本机自检连接/超时失败现降级为非阻断参考提示，收到真实 Muse 活跃调用后自动优先显示「已确认可达」；令牌在任意已认证调用后立即切换为「已接入 · 未同步名称」而非长期停在等待同步；新建令牌弹窗始终显示「复制接入说明」并在前置条件未就绪时直出原因；首次配置完成后自动隐藏右下角指引浮窗并将「连接」页按钮改为「关闭指引」；同时自动读取 Tailscale `Health` 告警识别协调服务器失联并提示排查本机代理/VPN 分流规则。
+  - 在 `src-tauri/src/lib.rs` 与 `service.rs` 中将 `.ts.net` 本机探测默认绕过系统 HTTP 代理（`.no_proxy()`），区分传输/超时类未确认结果（`agent_probe_inconclusive`）与确定性 HTTP/协议异常，并在收到真实 Muse 专用令牌调用时记录 `agent_peer_verified_at`（排除内部健康探针）且于令牌首次使用时立即推送 `bridge-snapshot` 消除 15 秒轮询延迟；前端 `setup-guide.tsx`、`connection-presentation.ts`、`overview.tsx` 与 `App.tsx` 同步取消自检对向导下一步的硬阻断、对未确认结果改用温和提示，并以真实 Muse 实测状态优先。
+  - 在 `src/components/agent-connection.tsx` 将令牌主标题与「是否已使用」和「是否已同步 Muse 名称」解耦（已调用未同步时显示「已接入 · 未同步名称」并附说明），并将新建/轮换令牌弹窗的「复制接入说明」按钮由条件隐藏改为常显，未开启连接或未保存设备名时置灰并展示明确前置提示。
+  - 在 `src-tauri/src/tunnel.rs`、`service.rs` 与 `src/pages/connection.tsx` 解析 `tailscale status --json` 的 `Health` 告警数组与节点在线状态，识别协调服务器失联/同步异常（`OutOfSync` / `tailscale_out_of_sync`）并记录脱敏运行日志、展示排障引导，同时在四语 `README*.md` 常见问题中补充本机代理/VPN 排查说明。
+- **优化 Tailscale Serve 代理路由排障指引与命令执行参数说明**（[#9](https://github.com/hangxianli/ShandianLink/pull/9)）：在四语接入说明与 README 常见问题中补充 Tailscale Serve 代理路由排查顺序（避免将沙箱/代理走错端口导致的无响应断开误判为设备离线），并明确命令接口的 `timeout_sec` 与直调程序名规则。
+  - 在 `src/lib/agent-setup.ts` 的四语 `tailnetOnly` 提示中补充环境无关的代理路由排查顺序（优先核对 `.ts.net` 是否走环境预留的 Tailnet 代理路由，再核对同网/证书与临时切 Funnel）；在 `POST /agent/v1/exec` 说明中补充可选 `timeout_sec`（默认 60 秒、最高 300 秒）以及 `direct` 模式 `program` 仅接受不含 `/`、`\`、`:` 的裸程序名提示。
+  - 在四语 `README*.md` 的常见问题章节同步新增 Tailscale Serve「本机显示正常但 Muse 连不上/空回复断开」排查条目。
+
+- **加固 Windows 写受限沙箱 `.git/hooks` 与 `.git` 保护，并优化远程审批非零退出展示与 Windows 命令中文输出解码**（[#9](https://github.com/hangxianli/ShandianLink/pull/9)）：Windows 沙箱现与 macOS 统一拦截对工作区 `.git/hooks` 与 `.git/config` 的写入、删除及重命名绕过；远程审批页不再将非零退出码显示为绿色「成功」，中文 Windows 下 `PowerShell`/`cmd` 输出也不再出现乱码。
+  - 在 `core/sandbox/windows.rs` 为 `<cwd>/.git/hooks`（可继承及既有子项）与 `<cwd>/.git/config` 施加针对工作区专属合成 SID 的 `DENY_ACCESS` 写保护（快速路径同样无条件校验），并在子进程存活期间对 `.git`、`.git/config`、`.git/hooks` 及既有 hook 文件持有不可继承的无 `FILE_SHARE_DELETE` 数据/目录读守卫句柄，退出后自动释放且对普通宿主机进程零副作用。
+  - 在 `core/remote_approval_assets/app.js` 为四语新增非零退出状态（`异常退出` / `Exited` / `異常終了` / `비정상 종료`）并以失败警示样式区分；在 `core/exec_runtime.rs` 新增 `decode_process_output`，优先 UTF-8 解码并在 Windows 上对非合法 UTF-8 字节回退按系统 OEM/ANSI 代码页（`MultiByteToWideChar`）转换。
+- **修复 macOS 窗口向下滚动或聚焦输入框后顶部标题栏与导航栏被顶出视口且无法回滚的问题**（[#9](https://github.com/hangxianli/ShandianLink/pull/9)）：锁定根文档与滚动容器的 `overflow` 与 `overscroll-behavior` 边界，确保长页面回滑时顶部栏始终固定可见。
+  - 在 `src/index.css`、`src/App.tsx` 与 `src/components/ui/scroll-area.tsx` 为 `html`/`body`/`#root`、`<main>`、`<Tabs>` 及 `ScrollArea` 统一设置 `overflow: hidden` 与 `overscroll-behavior`，阻断 WKWebView 惯性回弹及 `scrollIntoView` 触发外层文档滚动。
+
 ## [v0.5.7] - 2026-12-08
 
 ### 新增功能
