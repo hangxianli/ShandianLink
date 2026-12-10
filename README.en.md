@@ -135,7 +135,7 @@ File indexing starts in the background after you first save permissions (Windows
 
 ## Access and connection boundaries
 
-- **File & sensitive-path protection**: Muse's file operations follow the saved access scope and the current OS account's permissions. Folder selection deduplicates by filesystem directory identity so differently cased folders on case-sensitive volumes can be authorized separately. Credential directories, token-bearing configs, and browser credential stores (such as `~/.muse-bridge`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.docker`, `~/.kube`, `~/.azure`, gcloud, `~/.npmrc`, `~/.pypirc`, macOS `~/Library/Keychains`, and Chrome / Edge / Firefox credential containers) are excluded by default, and system folders, Startup/autostart folders, shell profiles, `.gitconfig`, and the app directory (including macOS `.app` bundles) are write-protected by default. Reads and atomic writes are verified through open OS handles.
+- **File & sensitive-path protection**: Muse's file operations follow the saved access scope and the current OS account's permissions. Folder selection deduplicates by filesystem directory identity so differently cased folders on case-sensitive volumes can be authorized separately. Credential directories, token-bearing configs, and browser credential stores (such as `~/.muse-bridge`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.docker`, `~/.kube`, `~/.azure`, gcloud, `~/.npmrc`, `~/.pypirc`, macOS `~/Library/Keychains`, and Chrome / Edge / Firefox credential containers) are excluded by default, and system folders, Startup/autostart folders, shell profiles, `.gitconfig`, and the app directory (including macOS `.app` bundles) are write-protected by default. Reads and atomic writes are verified through open OS handles. On Windows, folder mode also supports LAN SMB/UNC network shares (mapped drives are normalized to canonical UNC paths; scoped strictly to file read/write/list and on-demand search with `exec` disabled, excluded from background Everything monitoring, and isolated per root so an offline share returns HTTP 503 without stalling launch or disrupting local drives; note that SMB clients cannot detect server-side symlinks or prevent remote concurrent edits on the share host).
 - **Per-workspace write-restricted sandbox**: Local command execution is supported on Windows and macOS and is off by default; enable it under **File Access** with at least one readable and writable authorized scope before Muse setup instructions advertise command tools (re-copy the setup instructions after enabling). On Windows, commands run under `CreateRestrictedToken(WRITE_RESTRICTED)` + per-workspace SHA-256 SIDs + `JobObject` limits, locking `.git/hooks` and `.git/config` read-only and holding non-inheritable no-delete guard handles during execution to block `.git` / hooks rename or deletion bypasses (note that `Everyone` and `RESTRICTED` SIDs remain in the restricting token, so locations writable by those SIDs remain writable). On macOS, ShandianLink dynamically generates Seatbelt (`/usr/bin/sandbox-exec`) write-restricted profiles (denying writes outside the workspace and per-job temp dir by default, locking `.git/hooks` read-only and blocking `.git` rename/unlink bypasses, blocking `LaunchAgents`/`LaunchDaemons` writes, and masking `~/.muse-bridge`, `~/.ssh`, `~/Library/Keychains`, etc.). macOS uses a dedicated process group (`setsid`/`killpg`) for full process-tree teardown. Bare drive/filesystem roots are rejected on all platforms, internal and credential-like environment variables are stripped, and sandbox initialization fails closed without silently falling back to unsandboxed execution.
 - **3-tier risk model, cross-device remote approval & timed auto-approve**:
   - **Auto-allowed**: Standard read-only and project build/test commands (such as `git status`/`diff`/`log`, `cargo test`/`check`, `pnpm build`, `pytest`) run without interrupting you and return HTTP 200 directly when they finish quickly; pure read-only direct commands skip workspace write ACLs entirely.
@@ -201,6 +201,56 @@ Separate two common causes: (1) **An inconclusive local self-check does not mean
 
 Because prebuilt macOS packages are not yet Apple Developer ID notarized, Gatekeeper blocks browser-downloaded builds on first launch. Try opening `ShandianLink.app` once, then click **Open Anyway** under **System Settings → Privacy & Security**; on macOS Sequoia (15+), run `xattr -dr com.apple.quarantine /Applications/ShandianLink.app` once in Terminal (see [Download and install](#download-and-install)).
 
+
+## FAQ
+
+### Why do I need ShandianLink if Muse already runs in the cloud?
+
+Muse runs in the cloud and cannot reach files or developer tools on your local computer on its own. ShandianLink runs a controlled local service on your machine and exposes only your authorized folders and command capabilities over an encrypted tunnel, rejecting everything outside that scope (see [Quick start](#quick-start) and [Access and connection boundaries](#access-and-connection-boundaries)).
+
+### Do I need a static public IP or router port forwarding?
+
+No. Connections work through Tailscale Funnel, Tailscale Serve, or a Cloudflare named tunnel on your own domain. If you do not want a public endpoint—and your Muse cloud machine is joined to the same Tailscale network—choose Tailscale Serve so the endpoint stays strictly inside your private Tailnet (see [Access and connection boundaries](#access-and-connection-boundaries)).
+
+### Does ShandianLink route traffic through third-party relay servers or collect my data?
+
+No. ShandianLink is open-source under the MIT license and runs entirely on your own computer with no proprietary cloud relay or telemetry backend. Your files and commands travel only over the encrypted Tailscale or Cloudflare tunnel you configure between your computer and Muse.
+
+### How are tokens stored, and what if one leaks?
+
+Only SHA-256 hashes are stored on disk, plaintext is shown once on creation or individual rotation, and tokens are automatically redacted in logs. Each Muse gets its own token with independent operation toggles and folder-tree scoping, so you can disable, rotate, or revoke a single token anytime without disrupting other Muses (see [Access and connection boundaries](#access-and-connection-boundaries)).
+
+### If the sandbox fails to start, does ShandianLink fall back to running unsandboxed?
+
+Never. If no sandbox backend is available on any platform (Windows or macOS), command execution is strictly refused fail-closed without ever downgrading to unsandboxed execution (see [Access and connection boundaries](#access-and-connection-boundaries)).
+
+### Can Muse approve its own commands or expand authorized folders?
+
+No. The cross-device Remote Approval Console (`/approval`) is off by default (returning 404); when enabled, it uses a completely separate out-of-band browser session and strictly rejects requests carrying Muse tokens, while approval sessions cannot call any file or command APIs. Remote control is also shrink-only (L1): it can never add or expand authorized folders on the host (see [Access and connection boundaries](#access-and-connection-boundaries)).
+
+### Can I connect multiple computers at the same time?
+
+Yes. You can run ShandianLink simultaneously across Windows and macOS machines; each host has its own device name, connector, and dedicated tokens so you can address any machine by name in Muse without mix-ups (see [Quick start](#quick-start)).
+
+### Is command execution enabled by default?
+
+No. Command execution is supported on Windows and macOS, but it is turned off by default everywhere. ShandianLink advertises command tools to Muse only after you explicitly enable it under **File Access** and authorize at least one readable and writable project folder (see [Access and connection boundaries](#access-and-connection-boundaries)).
+
+### What if Playwright, Puppeteer, or other multi-process tools fail with "Access denied" in the sandbox?
+
+The write-restricted sandbox is designed for ordinary single-process commands inside the workspace; blocking multi-process runtimes that spawn external drivers or subprocesses (such as Playwright, Puppeteer, or Electron) is expected isolation behavior rather than a bug. Pass `"unsandboxed": true` in `POST /agent/v1/exec` to run outside the sandbox after explicit approval; ShandianLink also returns a `sandbox_hint` field when this failure pattern is detected (see [Access and connection boundaries](#access-and-connection-boundaries)).
+
+### What if ShandianLink shows connected under Tailscale Serve, but Muse cannot reach it or gets an empty reply?
+
+Troubleshoot in this order: (1) **Client-side proxy routing (check first)**—if Muse runs inside a sandbox or cloud environment behind an HTTP proxy, requests to `*.ts.net` hosts may need that environment's dedicated Tailnet proxy route or port instead of the default internet egress proxy; using the default egress proxy typically drops connections with no response (such as `RemoteDisconnected` or `Empty reply`), closely mimicking an offline host or stopped app; (2) **Tailnet and certificates**—confirm Muse and your computer are on the same Tailnet with both MagicDNS and HTTPS Certificates enabled in the Tailscale admin console; (3) **Local service status**—verify on the ShandianLink **Connection** tab that the tunnel is active and the HTTPS port matches the URL configured in Muse (see [Access and connection boundaries](#access-and-connection-boundaries)).
+
+### What if local self-check fails, or Tailscale goes Out of sync / drops after connecting?
+
+Separate two common causes: (1) **An inconclusive local self-check does not mean peers cannot connect**—probing your own `*.ts.net` hostname from the same computer often fails under local proxy/VPN routing or routers without NAT hairpinning even while Muse can reach it fine; you can continue directly and verify from Muse, and ShandianLink will mark the entry as confirmed reachable once live requests arrive. (2) **Local proxy/VPN routing disrupting Tailscale sync**—if Tailscale reports `Out of sync`, cannot reach its coordination server, or times out after working briefly, check your host proxy/VPN environment (including TUN mode, node reachability to the coordination server, and split-tunnel rules). Adding direct bypass rules for `tailscaled`/`tailscale`/`tailscale-ipn` processes, `100.64.0.0/10`, and `tailscale.com` / `tailscale.io` domains typically restores stability (see [Access and connection boundaries](#access-and-connection-boundaries)).
+
+### What if macOS says ShandianLink is damaged or blocked by Gatekeeper?
+
+Because prebuilt macOS packages are not yet Apple Developer ID notarized, Gatekeeper blocks browser-downloaded builds on first launch. Try opening `ShandianLink.app` once, then click **Open Anyway** under **System Settings → Privacy & Security**; on macOS Sequoia (15+), run `xattr -dr com.apple.quarantine /Applications/ShandianLink.app` once in Terminal (see [Download and install](#download-and-install)).
 
 ## Build from source
 
