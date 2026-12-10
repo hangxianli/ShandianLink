@@ -135,7 +135,7 @@
 
 ## 权限与连接边界
 
-- **文件与敏感路径保护**：Muse 的操作受已保存的授权范围和当前系统账户权限约束。目录选择按文件系统目录对象去重，大小写敏感卷上同名异大小写的目录可分别授权。默认排除凭证私钥目录、含令牌配置与浏览器凭证库（如 `~/.muse-bridge`、`~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.docker`、`~/.kube`、`~/.azure`、gcloud、`~/.npmrc`、`~/.pypirc`、macOS `~/Library/Keychains` 及 Chrome / Edge / Firefox 凭证容器），并对系统目录、启动项、Shell Profile、`.gitconfig` 与程序自身目录（含 macOS `.app` 包）启用默认写保护；文件读取与原子写入通过已校验的内核句柄完成。
+- **文件与敏感路径保护**：Muse 的操作受已保存的授权范围和当前系统账户权限约束。目录选择按文件系统目录对象去重，大小写敏感卷上同名异大小写的目录可分别授权。默认排除凭证私钥目录、含令牌配置与浏览器凭证库（如 `~/.muse-bridge`、`~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.docker`、`~/.kube`、`~/.azure`、gcloud、`~/.npmrc`、`~/.pypirc`、macOS `~/Library/Keychains` 及 Chrome / Edge / Firefox 凭证容器），并对系统目录、启动项、Shell Profile、`.gitconfig` 与程序自身目录（含 macOS `.app` 包）启用默认写保护；文件读取与原子写入通过已校验的内核句柄完成。Windows 文件夹模式另支持授权局域网 SMB/UNC 网络共享目录（映射盘符自动归一化为规范 UNC 路径，仅开放文件读写与按需搜索，禁止命令执行，不纳入 Everything 持续监控，单根离线时仅该网络目录返回 503 而不阻塞启动或影响本机磁盘；注意 SMB 客户端无法检测共享服务器端的符号链接或阻止共享主机侧并发修改）。
 - **每工作区独立写受限沙箱**：命令执行支持 Windows 与 macOS 且默认关闭，需在「文件权限」开启并至少授权一个可读写的项目范围后才会向 Muse 公布命令工具（开启后请重新复制接入说明发给 Muse）。Windows 采用 `CreateRestrictedToken(WRITE_RESTRICTED)` + 每工作区 SHA-256 派生 SID + `JobObject` 硬限制，锁定工作区内 `.git/hooks` 与 `.git/config` 不可写并在运行期间以不可继承守卫句柄阻止重命名/删除 `.git` 及 hooks（注意受限令牌仍含 `Everyone`/`RESTRICTED` SID，对二者可写的位置同样可写）；macOS 基于系统内置 `/usr/bin/sandbox-exec`（Seatbelt）动态生成写受限配置（默认拒绝全盘写入、仅放行当前工作区与单任务临时目录、锁死 `.git/hooks` 不可写并禁止重命名/删除 `.git` 目录、拦截 `LaunchAgents`/`LaunchDaemons` 写入，并遮蔽 `~/.muse-bridge`、`~/.ssh`、`~/Library/Keychains` 等敏感目录）；macOS 配合独立进程组（`setsid`/`killpg`）清理整棵子进程树；所有平台均禁止直接对盘符或 `/` 根目录执行、剥离内部与凭证类环境变量、沙箱不可用时严格失败收口（绝不静默降级无沙箱）。
 - **三档风险分流、跨设备远程审批与限时免审批**：
   - **自动放行**：项目内常见只读与标准开发构建/测试命令（如 `git status`/`diff`/`log`、`cargo test`/`check`、`pnpm build`、`pytest` 等），快速命令在短等待内直接返回 HTTP 200 与完整输出；纯只读直调命令不触碰工作区写权限。
@@ -201,6 +201,56 @@ Muse 运行在云端，本身碰不到你本地的文件和开发环境。Shandi
 
 由于 macOS 预构建包目前尚未经 Apple Developer ID 签名与公证，从浏览器下载后首次打开会被系统拦截。先双击尝试打开一次后前往 **系统设置 → 隐私与安全性** 点击 **仍要打开**；若在 macOS Sequoia（15+）仍提示已损坏，在终端执行一次 `xattr -dr com.apple.quarantine /Applications/ShandianLink.app` 即可（详见 [下载与安装](#下载与安装)）。
 
+
+## 常见问题
+
+### Muse 自己不能访问我电脑上的文件，为什么需要 ShandianLink？
+
+Muse 运行在云端，本身碰不到你本地的文件和开发环境。ShandianLink 在你自己的电脑上运行一个受控本地服务，经加密隧道把你授权范围内的文件与命令能力开放给 Muse，授权范围之外一律拒绝（详见 [使用指南](#使用指南) 与 [权限与连接边界](#权限与连接边界)）。
+
+### 需要公网 IP 或者做端口映射吗？
+
+不需要。连接通过 Tailscale Funnel、Tailscale Serve 或自有域名 Cloudflare 命名隧道打通。如果你不想把入口暴露到公网，只要运行 Muse 的云电脑已加入同一个 Tailnet，就可以选择 Tailscale Serve，入口只存在于你的 Tailnet 内网（详见 [权限与连接边界](#权限与连接边界)）。
+
+### 会经过第三方中转服务器或收集我的数据吗？
+
+不会。ShandianLink 采用 MIT 协议开源，完全运行在你自己的电脑上，没有自建云端中转或遥测服务；你的文件与命令流量仅经你自主选择的 Tailscale 或 Cloudflare 加密通道在你的电脑与 Muse 之间传输。
+
+### 令牌是怎么保存的？泄露了怎么办？
+
+磁盘上只保存令牌的 SHA-256 哈希，明文仅在新建或单令牌轮换时展示一次，日志也会自动脱敏。每个 Muse 使用独立令牌并可单独限定操作开关与树形子目录范围；一旦怀疑泄露，随时可以单独停用、轮换或撤销该令牌，不影响其他 Muse 的接入（详见 [权限与连接边界](#权限与连接边界)）。
+
+### 沙箱起不来的时候，会降级成没有沙箱直接运行吗？
+
+不会。如果任一平台（Windows / macOS）没有任何可用沙箱后端，命令会直接被拒绝执行，绝不静默降级为无沙箱运行（详见 [权限与连接边界](#权限与连接边界)）。
+
+### Muse 能自己批准命令或扩大授权目录吗？
+
+不能。跨设备远程审批台（`/approval`）默认关闭（返回 404），开启后走完全独立的带外会话通道并强制拒绝携带 Muse 令牌的请求；反过来，审批端浏览器会话也调用不了任何文件或命令接口。同时远程端严格遵循「只收不扩」边界，不能远程新增或扩大本机已授权的目录范围（详见 [权限与连接边界](#权限与连接边界)）。
+
+### 多台电脑可以同时接入吗？
+
+可以。你可以同时在 Windows 与 macOS 电脑上运行 ShandianLink；每台设备拥有独立的名称、连接器与专用令牌，在 Muse 里按设备名点名即可精准调度，不会串台（详见 [使用指南](#使用指南)）。
+
+### 命令执行默认是开着的吗？
+
+不是。Windows 与 macOS 两端均支持受控命令执行，但默认全部关闭；只有当你在本机「文件权限」主动开启并至少授权一个可读写的项目目录后，ShandianLink 才会向 Muse 公布命令能力（详见 [权限与连接边界](#权限与连接边界)）。
+
+### 在沙箱里运行 Playwright / Puppeteer 等多进程工具报「拒绝访问」怎么办？
+
+写受限沙箱默认面向常规单进程及工作区内命令；需要拉起外部驱动或子进程的多进程运行时（如 Playwright、Puppeteer、Electron 等）被沙箱拦截属于预期安全边界，不应放宽沙箱隔离。请在 `POST /agent/v1/exec` 中显式传入 `"unsandboxed": true` 并经本机或远程审批确认后以非沙箱模式运行；ShandianLink 也会在检测到此类拦截时通过 `sandbox_hint` 字段主动提示切换（详见 [权限与连接边界](#权限与连接边界)）。
+
+### 使用 Tailscale Serve 时，本机显示正常连接但 Muse 连不上或报空回复断开怎么办？
+
+请按以下顺序排查：① **Muse 侧代理路由（最优先）**——若 Muse 运行在带 HTTP 代理的沙箱或云端环境中，访问 `*.ts.net` 地址可能需要走该环境为 Tailnet 预留的专用代理路由或端口，而不是默认外网出口；走错默认出口时常见现象是连接被远端无响应断开（如 `RemoteDisconnected` / `Empty reply`），表现极像电脑离线或应用未运行，应先核对代理路由再判断设备状态；② **Tailnet 与证书配置**——确认 Muse 与本机已加入同一 Tailnet，且 Tailscale 管理台已开启 MagicDNS 与 HTTPS Certificates；③ **本机服务状态**——在 ShandianLink「连接」页核对服务处于「已连接」状态、HTTPS 端口与 Muse 中配置的地址一致（详见 [权限与连接边界](#权限与连接边界)）。
+
+### 本机入口自检失败，或 Tailscale 提示 Out of sync / 接入后突然掉线怎么办？
+
+先区分两类常见原因：① **本机自检未能确认不等于对端不可达**——本机访问自己的 `*.ts.net` 地址常受本机代理/VPN 路由或家用路由器不支持 NAT 回流影响，即使本机自检未能确认，Muse 从外部或同 Tailnet 仍可能正常连入；可直接跳过自检交由 Muse 实测，收到真实 Muse 调用后状态会自动转为「已确认可达」。② **本机代理/VPN 影响了 Tailscale 同步**——若 Tailscale 出现 `Out of sync`、无法连接协调服务器或连接一段时间后超时掉线，请检查本机的代理/VPN 环境（包括但不限于 TUN 模式、所用节点对协调服务器的连通性与分流规则）；必要时为 Tailscale 配置直连放行（优先放行 `tailscaled` / `tailscale` / `tailscale-ipn` 进程、排除或直连 `100.64.0.0/10` 网段、直连 `tailscale.com` 与 `tailscale.io` 域名，详见 [权限与连接边界](#权限与连接边界)）。
+
+### macOS 提示「已损坏」或被 Gatekeeper 拦截怎么办？
+
+由于 macOS 预构建包目前尚未经 Apple Developer ID 签名与公证，从浏览器下载后首次打开会被系统拦截。先双击尝试打开一次后前往 **系统设置 → 隐私与安全性** 点击 **仍要打开**；若在 macOS Sequoia（15+）仍提示已损坏，在终端执行一次 `xattr -dr com.apple.quarantine /Applications/ShandianLink.app` 即可（详见 [下载与安装](#下载与安装)）。
 
 ## 从源码构建
 
