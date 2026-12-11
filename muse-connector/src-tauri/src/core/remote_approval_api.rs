@@ -20,9 +20,7 @@ use subtle::ConstantTimeEq;
 use super::api::ApiState;
 use super::audit::{AuditEntry, now_iso};
 use super::exec_policy::RiskTier;
-use super::exec_runtime::{
-    ApprovalActor, ApprovalDecision, MAX_TIMED_GRANT_SECS, MIN_TIMED_GRANT_SECS, TimedGrantTier,
-};
+use super::exec_runtime::{ApprovalActor, ApprovalDecision, MIN_TIMED_GRANT_SECS, TimedGrantTier};
 use super::remote_approval::{
     APPROVAL_COOKIE_NAME, APPROVAL_CSRF_HEADER, AuthenticatedRemoteDevice, PairError,
     PinVerifyError,
@@ -200,13 +198,33 @@ fn is_https_request(headers: &HeaderMap) -> bool {
     if headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
+        .and_then(|p| p.split(',').next())
+        .map(str::trim)
         .is_some_and(|p| p.eq_ignore_ascii_case("https"))
     {
         return true;
     }
     if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
-        let host_only = host.split(':').next().unwrap_or(host);
-        if !matches!(host_only, "127.0.0.1" | "localhost" | "[::1]" | "::1") {
+        let host = host.trim();
+        // A bracketed IPv6 literal contains colons itself: require a matching
+        // closing bracket followed only by an optional `:port`.
+        let valid_port = |suffix: &str| {
+            suffix.is_empty()
+                || suffix
+                    .strip_prefix(':')
+                    .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        };
+        let is_loopback = if let Some(rest) = host.strip_prefix('[') {
+            rest.split_once(']')
+                .is_some_and(|(addr, tail)| addr == "::1" && valid_port(tail))
+        } else {
+            let (addr, tail) = match host.find(':') {
+                Some(idx) => (&host[..idx], &host[idx..]),
+                None => (host, ""),
+            };
+            (addr == "127.0.0.1" || addr.eq_ignore_ascii_case("localhost")) && valid_port(tail)
+        };
+        if !is_loopback {
             return true;
         }
     }
@@ -619,7 +637,23 @@ async fn api_logout(State(state): State<ApiState>, req: Request) -> Response {
         Err(resp) => return resp,
     };
     let remote = state.remote_approval().unwrap();
-    let _ = remote.revoke_device(&device.device_id);
+    // If the session cannot be removed from disk it is still valid. Report
+    // that instead of clearing the cookie and claiming the sign-out worked.
+    if remote.revoke_device(&device.device_id).is_err() {
+        record_audit(
+            &state,
+            "POST",
+            "/approval/api/logout",
+            true,
+            Some(format!("logout_failed {}", device.label)),
+            500,
+            Some(format!("remote_web:{}:{}", device.device_id, device.label)),
+        );
+        return json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"error": "save_failed"}),
+        );
+    }
     remote.mark_device_offline(&device.device_id);
     record_audit(
         &state,
@@ -772,7 +806,10 @@ async fn api_decide_approval(
 
 #[derive(Deserialize)]
 struct TimedGrantRequest {
-    token_id: String,
+    #[serde(default)]
+    token_id: Option<String>,
+    #[serde(default)]
+    token_ids: Vec<String>,
     tier: TimedGrantTier,
     duration_sec: u64,
     #[serde(default)]
@@ -797,7 +834,22 @@ async fn api_grant_timed(State(state): State<ApiState>, req: Request) -> Respons
             json!({"error": "confirmation_required"}),
         );
     }
-    if !(MIN_TIMED_GRANT_SECS..=MAX_TIMED_GRANT_SECS).contains(&payload.duration_sec) {
+    let mut token_ids: Vec<String> = payload
+        .token_ids
+        .into_iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if token_ids.is_empty()
+        && let Some(tid) = payload.token_id.as_deref().map(str::trim)
+        && !tid.is_empty()
+    {
+        token_ids.push(tid.to_owned());
+    }
+    if token_ids.is_empty() {
+        return json_response(StatusCode::BAD_REQUEST, json!({"error": "token_required"}));
+    }
+    if !(MIN_TIMED_GRANT_SECS..=payload.tier.max_duration_secs()).contains(&payload.duration_sec) {
         return json_response(
             StatusCode::BAD_REQUEST,
             json!({"error": "invalid_duration"}),
@@ -811,14 +863,19 @@ async fn api_grant_timed(State(state): State<ApiState>, req: Request) -> Respons
     }
     let remote = state.remote_approval().unwrap();
     let actor_label = format!("remote_web:{}:{}", device.device_id, device.label);
-    if payload.tier == TimedGrantTier::Full && remote.has_pin() {
+    if payload.tier.requires_remote_pin(payload.duration_sec) && remote.has_pin() {
         if let Err(err) = remote.verify_pin_if_configured(payload.pin.as_deref()) {
+            let tag = if payload.tier == TimedGrantTier::Full {
+                "pin_failed:timed_full"
+            } else {
+                "pin_failed:timed_sandbox_long"
+            };
             record_audit(
                 &state,
                 "POST",
                 "/approval/api/timed-grants",
                 true,
-                Some("pin_failed:timed_full".into()),
+                Some(tag.into()),
                 if err == PinVerifyError::Locked {
                     429
                 } else {
@@ -834,13 +891,10 @@ async fn api_grant_timed(State(state): State<ApiState>, req: Request) -> Respons
         device_id: device.device_id.clone(),
         label: device.label.clone(),
     };
-    match exec.grant_timed_auto_approve(
-        &payload.token_id,
-        payload.tier,
-        payload.duration_sec,
-        actor,
-    ) {
-        Ok(view) => {
+    match exec.grant_timed_auto_approve_batch(&token_ids, payload.tier, payload.duration_sec, actor)
+    {
+        Ok(views) => {
+            let joined_ids: Vec<&str> = views.iter().map(|v| v.token_id.as_str()).collect();
             record_audit(
                 &state,
                 "POST",
@@ -848,7 +902,7 @@ async fn api_grant_timed(State(state): State<ApiState>, req: Request) -> Respons
                 true,
                 Some(format!(
                     "timed_grant:{}:{}:{}s",
-                    payload.token_id,
+                    joined_ids.join(","),
                     payload.tier.as_str(),
                     payload.duration_sec
                 )),
@@ -859,7 +913,8 @@ async fn api_grant_timed(State(state): State<ApiState>, req: Request) -> Respons
                 StatusCode::OK,
                 json!({
                     "ok": true,
-                    "grant": view,
+                    "grant": views.first(),
+                    "grants": views,
                     "state": build_state_payload(&state, Some(&device)),
                 }),
             )
@@ -872,8 +927,12 @@ async fn api_grant_timed(State(state): State<ApiState>, req: Request) -> Respons
 struct RevokeTimedRequest {
     #[serde(default)]
     token_id: Option<String>,
+    #[serde(default)]
+    token_ids: Vec<String>,
     #[serde(default = "default_true")]
     abort_running: bool,
+    #[serde(default)]
+    clear_sessions: bool,
 }
 
 fn default_true() -> bool {
@@ -898,29 +957,51 @@ async fn api_revoke_timed(State(state): State<ApiState>, req: Request) -> Respon
         device_id: device.device_id.clone(),
         label: device.label.clone(),
     };
-    match payload.token_id.as_deref() {
-        Some(tid) if !tid.is_empty() => {
-            exec.revoke_timed_grant(tid, payload.abort_running, actor);
-        }
-        _ => {
-            exec.revoke_all_timed_grants(payload.abort_running, actor);
-        }
+    let mut target_ids: Vec<String> = payload
+        .token_ids
+        .into_iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if target_ids.is_empty()
+        && let Some(tid) = payload.token_id.as_deref().map(str::trim)
+        && !tid.is_empty()
+    {
+        target_ids.push(tid.to_owned());
     }
+    let outcome = exec.revoke_timed_grants(
+        (!target_ids.is_empty()).then_some(target_ids.as_slice()),
+        payload.abort_running,
+        payload.clear_sessions,
+        actor,
+    );
+    let target_desc = if target_ids.is_empty() {
+        "all".to_owned()
+    } else {
+        target_ids.join(",")
+    };
     record_audit(
         &state,
         "POST",
         "/approval/api/timed-grants/revoke",
         true,
         Some(format!(
-            "revoke_timed:token={:?}:abort={}",
-            payload.token_id, payload.abort_running
+            "revoke_timed:tokens={target_desc}:abort={}:clear_sessions={}:revoked={}:aborted={}",
+            payload.abort_running,
+            payload.clear_sessions,
+            outcome.revoked_grants,
+            outcome.aborted_jobs,
         )),
         200,
         Some(actor_label),
     );
     json_response(
         StatusCode::OK,
-        json!({"ok": true, "state": build_state_payload(&state, Some(&device))}),
+        json!({
+            "ok": true,
+            "outcome": outcome,
+            "state": build_state_payload(&state, Some(&device)),
+        }),
     )
 }
 
@@ -1030,5 +1111,63 @@ async fn api_disable_token(
             )
         }
         Err(msg) => json_response(StatusCode::NOT_FOUND, json!({"error": msg})),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers_with(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, val) in pairs {
+            map.insert(
+                header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_str(val).unwrap(),
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn is_https_request_distinguishes_loopback_from_remote_and_malformed_hosts() {
+        for loopback in [
+            "127.0.0.1",
+            "127.0.0.1:18790",
+            "localhost",
+            "LOCALHOST:18790",
+            "[::1]",
+            "[::1]:18790",
+        ] {
+            assert!(
+                !is_https_request(&headers_with(&[("host", loopback)])),
+                "expected loopback host {loopback:?} to allow non-Secure cookie"
+            );
+        }
+
+        for remote_or_malformed in [
+            "[::1]evil.com",
+            "[::1]:abc",
+            "[::1]:",
+            "[::1",
+            "localhost:abc",
+            "127.0.0.1.evil.com",
+            "example.ts.net",
+            "example.ts.net:443",
+        ] {
+            assert!(
+                is_https_request(&headers_with(&[("host", remote_or_malformed)])),
+                "expected host {remote_or_malformed:?} to require Secure cookie"
+            );
+        }
+
+        assert!(is_https_request(&headers_with(&[
+            ("host", "127.0.0.1:18790"),
+            ("x-forwarded-proto", "https"),
+        ])));
+        assert!(is_https_request(&headers_with(&[
+            ("host", "[::1]:18790"),
+            ("x-forwarded-proto", "https, http"),
+        ])));
     }
 }

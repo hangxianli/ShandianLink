@@ -6,6 +6,35 @@
 
 ## [Unreleased]
 
+## [v0.6.4] - 2026-12-11
+
+### 新機能
+- **複数 Muse トークンの同時期限付き自動承認・複数選択付与／取り消し・実行中コマンドの個別制御に対応**（[#11](https://github.com/hangxianli/ShandianLink/pull/11)）：デスクトップ版とリモート承認コンソール（`/approval`）の双方で、複数の Muse トークンがそれぞれ独立した期限付き自動承認を同時に保持できるようになりました（単一トークン時は従来どおりシンプル表示、複数トークン時はサンドボックス層の一括選択付与や他 Muse への追加に対応し、完全許可は引き続き 1 トークンずつの付与に限定）。デスクトップ上部バナーはレベル別にグループ表示して対象箇所へ直接ジャンプでき、有効一覧の実行中インジケーターにホバーすると詳細ポップオーバーからコマンド全文コピー・作業ディレクトリ・経過時間確認および単体／トークン単位の中断が可能で、取り消し時は統合複数選択ダイアログから選択取り消しまたは一括取り消し確認を行えます。
+  - `core/exec_runtime.rs`・`service.rs`・`lib.rs`・`core/remote_approval_api.rs` に原子的複数付与（`grant_timed_auto_approve_batch`）・選択取り消し（`RevokeTimedOutcome` を返す `revoke_timed_grants`）・実行中ジョブ中断コマンド（`abort_exec_job`／`abort_running_exec_jobs`）を追加し、`TimedGrantView` に `running_jobs`・`running_preview`・`running_job_items`・`active_sessions` とデスクトップ向け実行状態通知を追加。一括取り消し時に未付与トークンの手動実行ジョブを誤中断しないよう修正し、上書き（`replaced_grant`）・自然失効（`timed_grant_expired`）・権限変更時の監査記録を補完しました。
+  - `src/components/revoke-timed-grants-dialog.tsx`・`src/components/running-jobs-popover.tsx`・`src/components/ui/popover.tsx` を新設し、`timed-grant-dialog.tsx`・`roots.tsx`・`App.tsx`・`tray.rs`・`remote_approval_assets/{index.html,app.js,app.css}` および 4 言語 UI 文言を同期しました。
+- **サンドボックス内期限付き自動承認（レベル 2）に最大 7 日間の日数指定を追加（メモリ限定・非永続を維持）**（[#11](https://github.com/hangxianli/ShandianLink/pull/11)）：「時間指定（1–24 時間）」の後ろにレベル 2 専用の「日数指定（1–7 日）」を追加し、24 時間超は 5 秒カウントダウン・日数再入力および設定済みリモート PIN 照合を必須としました。完全許可（レベル 3）は 24 時間上限を厳守し、すべてメモリ限定（再起動・更新・一時停止・トークン停止で即消去）を維持したうえ、単調クロック＋壁時計の二重期限検証と自動期限クリーンアップによりスリープ時の期限延長や `00:00:00` 残留を解消しました。
+  - `core/exec_runtime.rs` で上限を `MAX_TIMED_GRANT_SANDBOX_SECS`（7 日）と `MAX_TIMED_GRANT_FULL_SECS`（24 時間）に分離し、`TimedGrantTier::requires_remote_pin`・二重期限チェック・非同期期限監視タスクを追加。複数日カウントダウン表示と `SECURITY.md`・4 言語 `README*.md` を同期しました。
+- **ログ画面とエクスポートダイアログで単一 Muse 単位の絞り込み・個別エクスポート・照合状態表示に対応**（[#11](https://github.com/hangxianli/ShandianLink/pull/11)）：「ログ」画面のフィルターバーと刷新した「ログをエクスポート」ダイアログの双方で、特定の Muse ごとに記録を絞り込んで個別出力できるようになりました（選択中の Muse を自動引き継ぎしてファイル名へ付与、CSV に `token_id` 列を追加、形式選択を JSONL / CSV カードと出力ファイル名プレビューへ改善し、ポーリングに伴うちらつきを解消して照合完了までエクスポートボタンを無効化）。詳細ダイアログでは Muse 名と操作元を分けて表示し、期限付き自動承認の自然失効も分かりやすく表示します。
+  - `src/pages/logs.tsx` と `src/components/log-export-dialog.tsx` で `buildLogTokenOptions` および `token_id`／`token_name` フィルターを共通化し、`/internal/timed-grant-expired` の表示・承認分類、バックグラウンドスナップショット更新による再読込ちらつき修正、デバウンス照合状態表示および実行ログ併用時の案内を追加しました。
+
+- **Windows のローカルディスク全体認可で SMB／UNC ネットワーク共有フォルダーの併用に対応**（[#11](https://github.com/hangxianli/ShandianLink/pull/11)）：「ローカルディスクの管理」と SMB ネットワーク共有を排他選択する必要がなくなり、ディスク全体モードのまま LAN の UNC／割り当てドライブ共有を追加・削除できます（フォルダーモードからの切替時は既存のネットワーク共有のみ引き継ぎ、過去のローカルフォルダーは再有効化しません）。ローカルディスクの Everything 高速検索を維持しつつ、ネットワーク共有のルート単位オフライン分離（503）とコマンド実行拒否（403）を保ちます。
+  - `core/access.rs`・`core/access_runtime.rs`・`service.rs` の `AccessPolicy` に独立した任意フィールド `network_roots` を追加し、`ScopeMode::Full` 下でのみ選択済みローカルディスクと結合。予約ディスク別名（`drive-*`・`root`・`test-disk`）や既存フォルダーとの別名衝突を拒否し、混合グローバル検索では常にネットワークルートを独立スコープでオンデマンドスキャン（Everything 利用可能時はローカルディスク高速化を維持し、未搭載時もネットワーク検索の飢餓を防止）。さらに `resolve_scoped_subdir`／`list_authorized_subfolders` の SMB サブフォルダー検査とサブフォルダーなし UNC 共有ルート（`\\server\share`）検証を揃えました。
+  - `src/components/file-access-panel.tsx`・`src/lib/agent-setup.ts`・`src/lib/use-bridge.ts` にディスクモード向けの「ネットワークパスを追加」UI・即時自動保存・双方向切替時の UNC 引き継ぎを追加し、4 言語 UI 文言と `README*.md` を同期しました。
+
+### 不具合修正・改善
+- **リモート承認コンソールとリクエスト処理の修正**（[#11](https://github.com/hangxianli/ShandianLink/pull/11) · [@KammyAugust11](https://github.com/KammyAugust11)）：サインアウトでセッションを削除できなかった場合は成功扱いにせず失敗を表示します。停止直後の再開でポーリングが二重に動く問題を修正し、初回読み込みがネットワーク失敗した場合は自動で再試行します。通知音は 1 つの `AudioContext` を使い回し、非常に大きなフォルダーの一覧はメモリ使用量を抑え、長すぎる相対パスは拒否します。
+  - `remote_approval_api.rs` で `Host: [::1]:ポート` を HTTPS と誤判定する問題を修正しつつ IPv6 角括弧・数値ポートおよび多段 `X-Forwarded-Proto` を厳格検証し、サインアウト失敗時は `save_failed` を返してセッション Cookie を消しません。`remote_approval_assets/app.js` では `save_failed` の 4 言語メッセージ、初回読み込みの指数バックオフと `502`/`503`/`504`（および非 JSON プロキシエラーページ）自動再試行、サインアウト二重送信防止を追加しました。`api.rs` は一覧を列挙しながら選別し（メモリは上限 5000 件に比例）、未認証レート制限テーブルの期限切れ項目削除に加えて `16384` 件の fail-closed 上限を設け、生バイナリ読み取り応答に `X-Content-Type-Options: nosniff` を追加しました。`path_guard.rs` と `access_runtime.rs` は 32 KiB を超える相対パスを正規化・分割前に `invalid path` として拒否します。
+- **起動時に無効な個別フォルダーのみを隔離し、API 全体が 502 で停止するのを防止**（[#11](https://github.com/hangxianli/ShandianLink/pull/11)）：保存済み設定に削除済みローカルフォルダーや取り外されたボリューム、誤って設定されたドライブルートが含まれていても、起動時に該当項目のみを隔離して残りの有効な権限でサービスを継続し、実行ログと「ファイル権限」画面に修復案内とワンクリック整理保存ボタンを表示します。保護対象の機密パス・開発モード逸脱・構造破損は引き続き厳格に fail-closed で遮断します。
+  - `core/access.rs` に `AccessPolicy::sanitize_loaded` を追加し、`core/access_runtime.rs`・`service.rs` で隔離警告を実行ログと `Snapshot.file_access_warnings` へ出力（警告残存時は同一内容保存の短絡を無効化）、`file-access-panel.tsx` に「無効な項目を整理して保存」ボタンを追加しました。
+- **表示言語を切り替えた際に既存の診断エラー詳細が旧言語のまま残る不具合を修正**：トンネル検証エラーおよびファイル権限隔離警告の 4 言語辞書と双方向逆引きを補完し、中・英・日・韓のどの言語へ切り替えても既存の接続エラーや警告文が完全に追従するよう修正しました。
+  - `src/lib/i18n.tsx` に診断メッセージの逆引きキャッシュと 4 言語複合パターン（トンネル利用不可詳細・権限修復・無効フォルダー隔離警告）を追加し、`src/lib/messages.ts` に不足していた `validate_provider` と `access.rs` の検証文言を追加しました。
+- **ドライブルート直下でのコマンド実行拒否に関するプロトコル案内と初回回避ガイドを強化**：ドライブ／`/` ルート直下での実行を拒否するサンドボックス境界は維持したまま、`GET /agent/v1/roots` にドライブルートとネットワークルートの一覧を追加し、403 エラー文言と 4 言語の接続手順でデスクトップや具体的サブフォルダーの取得・再試行を案内するとともに、ディスク全体モード時の「コマンド権限」カードに簡潔な注記を追加しました。
+  - `core/api.rs` の `GET /agent/v1/roots` に後方互換フィールド `exec_cwd_required_roots` と `network_roots` を追加し、`core/exec_runtime.rs` のドライブルート 403 メッセージで `/agent/v1/locations/desktop` と `/agent/v1/list` を案内、4 言語 `connectorBrief` と `src/pages/roots.tsx` を更新しました。
+
+### セキュリティ
+- **承認 PIN・ペアリングコード照合を直列化し、監査ログのフィールドと起動読み込みに上限を追加**（[#11](https://github.com/hangxianli/ShandianLink/pull/11) · [@KammyAugust11](https://github.com/KammyAugust11)）：PIN および使い捨てペアリングコードの照合はロック確認→検証→失敗回数の更新までを一貫したロックで直列化し、並列リクエストで失敗回数の上限を超えて推測できなくなりました。監査エントリはリクエスト制御フィールド（パスとエンドポイントは 4,096 文字、短いフィールドは 256 文字、実行時メッセージは 8,192 文字）をディスク書き込みとメモリキャッシュ格納の前に切り詰め、起動時の履歴読み込みにもバイト上限を設けて巨大な値や旧ログによる履歴消失・メモリ膨張を防止します。
+  - `remote_approval.rs` に `verify_pin_if_configured` / `set_pin` / `clear_pin` を直列化する `pin_verify` mutex を追加し、`redeem_pairing_code` / `create_pairing_code` も一貫した `pending_pairing -> limits` ロック順で直列化（並列誤 PIN・並列ペアリングの回帰テスト付き）。`audit.rs` は `Audit::record` / `runtime_entry` / `runtime_event` を単一パスで `...[truncated N chars]` 付き切り詰めし、`history_tail` の起動時読み込みを 16 MiB 上限に制限（ユニットテスト付き）。
+
 ## [v0.6.2] - 2026-12-10
 
 ### 新機能

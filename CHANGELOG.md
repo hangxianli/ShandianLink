@@ -8,6 +8,35 @@
 
 ## [Unreleased]
 
+## [v0.6.4] - 2026-12-11
+
+### 新增功能
+- **多 Muse 令牌并发限时免审批、多选放权 / 收回与运行中命令实时管控**（[#11](https://github.com/hangxianli/ShandianLink/pull/11)）：桌面端与远程审批控制台（`/approval`）现支持多个 Muse 令牌同时持有各自独立的限时免审批（单令牌保持极简开关，多令牌自动切换为紧凑勾选列表，支持沙箱档位一键批量放权与增量追加，完全放行仍限逐个令牌单独开启）。桌面端顶部横幅按档位独立分组并支持点击跳转定位；活跃授权行支持悬停查看运行中命令详情（含完整命令复制、工作目录、已运行计时）并单独中止某条或全部运行中任务；收回时通过统一多选弹窗按需收回所选或收回全部并可选中止运行中任务与 4 小时会话。
+  - 后端 `core/exec_runtime.rs`、`service.rs`、`lib.rs` 与 `core/remote_approval_api.rs` 新增原子批量放权 `grant_timed_auto_approve_batch`、选择性收回 `revoke_timed_grants`（返回 `RevokeTimedOutcome` 真实计数）以及运行中任务精准中止命令 `abort_exec_job` / `abort_running_exec_jobs`；扩展 `TimedGrantView` 实时附带 `running_jobs`、`running_preview`、`running_job_items` 与 `active_sessions` 并在任务启停时同步通知桌面端；修复全部收回时误中止未开免审批令牌的运行中任务的问题，同时补齐覆盖替换（`replaced_grant`）、自然到期（`timed_grant_expired`）与权限变更清除的完整审计记录。
+  - 前端新增 `src/components/revoke-timed-grants-dialog.tsx`、`src/components/running-jobs-popover.tsx`、`src/components/ui/popover.tsx`，并同步升级 `src/components/timed-grant-dialog.tsx`、`src/pages/roots.tsx`、`src/App.tsx`、`src-tauri/src/tray.rs` 及远程审批台 `remote_approval_assets/{index.html,app.js,app.css}` 与四语文案。
+- **沙箱内限时免审批（档位 2）新增自定义天数上限至 7 天，并坚守零持久化底线**（[#11](https://github.com/hangxianli/ShandianLink/pull/11)）：在「自定义小时（1–24）」之后为沙箱内免审批新增「自定义天数（1–7 天）」，超过 24 小时强制 5 秒冷却、手打天数二次确认并在远程审批台已设 PIN 时同步校验 PIN；完全放行（档位 3）仍严格封顶 24 小时，全部授权仍仅存内存（重启/更新/暂停连接/停用令牌立即清空），并采用单调时钟与挂钟双校验配合到期唤醒彻底杜绝休眠延寿与倒计时归零残留。
+  - 在 `core/exec_runtime.rs` 将上限拆分为 `MAX_TIMED_GRANT_SANDBOX_SECS`（7 天）与 `MAX_TIMED_GRANT_FULL_SECS`（24 小时），新增 `TimedGrantTier::requires_remote_pin` 与双时钟过期判断及异步到期唤醒器，在桌面端与远程审批台支持多天倒计时显示，并同步更新 `SECURITY.md` 与四语 `README*.md`。
+- **日志页与导出弹窗新增按 Muse 来源筛选、独立导出与匹配完成状态反馈**（[#11](https://github.com/hangxianli/ShandianLink/pull/11)）：在「日志」页筛选栏与重构后的「导出日志」弹窗中均支持按单个 Muse 筛选并独立导出（自动继承当前选中的 Muse 并在导出文件名中标注来源，CSV 同步附带 `token_id` 列，导出格式切换升级为 JSONL / CSV 双卡片与实时文件名预览，检索匹配未完成前导出按钮置灰且消除轮询闪烁），详情弹窗分别展示 Muse 名称与操作方并友好呈现限时免审批自然到期事件。
+  - 在 `src/pages/logs.tsx` 与 `src/components/log-export-dialog.tsx` 抽出共用 `buildLogTokenOptions` 与基于 `token_id` / `token_name` 的过滤逻辑，新增 `/internal/timed-grant-expired` 摘要与审批分类归集，修复导出弹窗随后台快照轮询重复重载导致的闪烁，并新增防抖匹配状态与系统级运行日志筛选提示。
+
+- **Windows 本机磁盘授权现支持同时附加 SMB/UNC 网络共享文件夹**（[#11](https://github.com/hangxianli/ShandianLink/pull/11)）：无需再在「管理本机磁盘」与 SMB 网络共享之间二选一；在整盘模式下可直接添加或移除局域网 UNC/映射盘共享目录（切换模式时自动保留已有网络共享路径而不误带历史本地文件夹），本机磁盘继续使用 Everything 加速索引，网络目录保持按需搜索、单根离线隔离（503）且严格禁止命令执行（403）。
+  - 在 `core/access.rs`、`core/access_runtime.rs`、`service.rs` 为 `AccessPolicy` 新增独立可选字段 `network_roots`，仅在 `ScopeMode::Full` 下与已选本机磁盘合并生效，校验别名不得与保留磁盘别名（`drive-*`/`root`/`test-disk`）及既有文件夹冲突；同时在混合全局搜索中将网络根始终拆分至独立作用域按需扫描（有 Everything 时本机磁盘继续走 Everything，无 Everything 时网络目录也不再被整盘扫描饿死），并修复 `resolve_scoped_subdir` / `list_authorized_subfolders` 对 SMB 子目录的重解析点校验与无子目录 UNC 共享根（`\\server\share`）校验。
+  - 在 `src/components/file-access-panel.tsx`、`src/lib/agent-setup.ts` 与 `src/lib/use-bridge.ts` 为 Windows 整盘模式提供「添加网络路径」区块、即时自动保存与模式双向切换时的网络共享承接，同步更新四语文案与 `README*.md`。
+
+### 问题修复与体验优化
+- **远程审批控制台与请求边界修复**（[#11](https://github.com/hangxianli/ShandianLink/pull/11)，感谢 [@KammyAugust11](https://github.com/KammyAugust11)）：退出登录在本机保存失败时如实提示而非假装成功；修复停止后立刻重连可能出现两个并行轮询循环的问题；首次加载遇到网络失败后自动重试；提示音复用同一个 `AudioContext`；超大目录列表降低内存占用；超长相对路径直接拒绝。
+  - `remote_approval_api.rs` 修正 `Host: [::1]:端口` 被误判为 HTTPS 的问题并严格校验方括号与数字端口（同时支持多级 `X-Forwarded-Proto`），退出失败时返回 `save_failed` 且不清除会话 Cookie；`remote_approval_assets/app.js` 补全 `save_failed` 四语提示、为首次加载增加指数退避与 `502`/`503`/`504`（及非 JSON 代理错误页）自动重试，并防止退出按钮重复并发提交。`api.rs` 在枚举时边选边留（内存与 5000 条返回上限成比例）、为未鉴权限流表增加过期清理与 `16384` 硬上限（满表按 fail-closed 拒绝），并在原始读取响应上增加 `X-Content-Type-Options: nosniff`。`path_guard.rs` 与 `access_runtime.rs` 对超过 32 KiB 的相对路径在规范化分配前直接返回 `invalid path`。
+- **启动加载自动隔离单个失效授权目录，避免整机 API 返回 502**（[#11](https://github.com/hangxianli/ShandianLink/pull/11)）：已保存配置中若出现单个目录被删除、外接卷拔出或误填入非法盘符根目录，应用启动时将仅隔离该失效条目并保留其余有效授权继续服务，同时在运行日志与「文件权限」页展示修复提醒并提供一键「清理失效条目并保存」；受保护敏感路径、开发模式越界与结构损坏仍保持严格 fail-closed 拦截。
+  - 在 `core/access.rs` 新增 `AccessPolicy::sanitize_loaded`，并在 `core/access_runtime.rs` 与 `service.rs` 中将隔离原因写入运行日志和 `Snapshot.file_access_warnings`（存在加载告警时不短路保存），在 `file-access-panel.tsx` 顶部提供非阻断警告与一键清理保存按钮。
+- **修复切换界面语言后既有诊断错误详情残留旧语言的问题**：补齐隧道配置校验与文件授权隔离告警的四语诊断词典，并支持跨语言双向识别，切至英/日/韩/简中任意语言时已生成的连接错误和配置告警均可实时完整切换。
+  - 在 `src/lib/i18n.tsx` 为 `diagnostic()` 新增跨语言反向查找表及四语复合诊断正则（涵盖隧道不可用详情、配置需修复与失效目录跳过告警），并在 `src/lib/messages.ts` 补全 `validate_provider` 与 `access.rs` 校验错误四语条目。
+- **优化命令沙箱盘符根目录的协议自描述与首次避坑引导**：保持「禁止直接对盘符或 `/` 根目录执行命令」的沙箱安全底线，在 `/agent/v1/roots` 新增结构化字段标注盘符根与网络目录，并将盘符根拒执行的 403 报错和四语接入说明升级为可直接引导 AI 选取桌面或具体子目录重试的提示，同时在整盘模式下的「命令授权」卡片补充简明说明。
+  - 在 `core/api.rs` 的 `GET /agent/v1/roots` 向后兼容新增 `exec_cwd_required_roots` 与 `network_roots`；更新 `core/exec_runtime.rs` 的盘符根 403 错误信息指引调用 `/agent/v1/locations/desktop` 或 `/agent/v1/list`；同步更新四语 `connectorBrief` 与 `src/pages/roots.tsx`。
+
+### 安全加固
+- **审批 PIN 与配对码校验串行化，审计日志字段与历史加载加上限**（[#11](https://github.com/hangxianli/ShandianLink/pull/11)，感谢 [@KammyAugust11](https://github.com/KammyAugust11)）：PIN 与一次性配对码校验均在「锁定检查 → 核验 → 失败计数更新」全程持有互斥锁，并行请求无法再绕过失败次数上限多猜。审计条目在落盘与写入内存缓存前对请求可控字段做长度限制（路径与端点 4096 字符、短字段 256、运行消息 8192），启动加载历史日志亦设置字节上限，超长请求值或异常旧日志无法再冲掉日志历史或撑大内存。
+  - `remote_approval.rs` 为审批状态新增 `pin_verify` 互斥锁（同步串行化 `verify_pin_if_configured` / `set_pin` / `clear_pin`），并以一致锁序（`pending_pairing` → `limits`）串行化 `redeem_pairing_code` / `create_pairing_code`，附并行错误 PIN 与并行配对码回归测试。`audit.rs` 在 `Audit::record` / `runtime_entry` / `runtime_event` 处单次遍历截断并附 `...[truncated N chars]` 标记，并为 `history_tail` 增加 16 MiB 启动读取硬上限，附单元测试覆盖。
+
 ## [v0.6.2] - 2026-12-10
 
 ### 新增功能

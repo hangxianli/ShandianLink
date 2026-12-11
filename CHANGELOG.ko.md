@@ -8,6 +8,35 @@
 
 ## [Unreleased]
 
+## [v0.6.4] - 2026-12-11
+
+### 추가됨
+- **다중 Muse 토큰 동시 시간 제한 자동 승인, 다중 선택 부여·회수 및 실행 중 명령 실시간 제어 지원**([#11](https://github.com/hangxianli/ShandianLink/pull/11)): 데스크톱 앱과 원격 승인 콘솔(`/approval`) 모두에서 여러 Muse 토큰이 각자 독립적인 시간 제한 자동 승인을 동시에 유지할 수 있습니다(단일 토큰 환경은 기존 간결한 토글을 유지하고, 다중 토큰 환경에서는 2단계 샌드박스 일괄 다중 선택 부여 및 추가 부여를 지원하며 3단계 전체 허용은 토큰별 개별 활성화 유지). 데스크톱 상단 배너는 단계별로 그룹 표시되고 클릭 시 해당 설정으로 바로 이동하며, 활성 항목의 실행 중 표시 위에 마우스를 올리면 팝오버에서 전체 명령 복사·작업 디렉터리·경과 시간 확인 및 개별/토큰 전체 실행 중 명령 중단이 가능하고, 회수 시 통합 다중 선택 모달에서 선택 회수 또는 전체 회수 확인과 함께 실행 중인 작업 중단 및 4시간 세션 초기화를 제어할 수 있습니다.
+  - `core/exec_runtime.rs`, `service.rs`, `lib.rs`, `core/remote_approval_api.rs`에 원자적 일괄 부여(`grant_timed_auto_approve_batch`), 선택 회수(`RevokeTimedOutcome`을 반환하는 `revoke_timed_grants`), 실행 중 명령 중단 명령(`abort_exec_job`, `abort_running_exec_jobs`)을 추가하고 `TimedGrantView`에 `running_jobs`·`running_preview`·`running_job_items`·`active_sessions`와 데스크톱 작업 상태 알림을 확장했습니다. 전체 회수 시 자동 승인이 없는 다른 토큰의 수동 실행 작업을 잘못 중단하지 않도록 수정했으며, 갱신(`replaced_grant`)·자연 만료(`timed_grant_expired`)·권한 변경 회수 감사 로그를 보완했습니다.
+  - `src/components/revoke-timed-grants-dialog.tsx`, `src/components/running-jobs-popover.tsx`, `src/components/ui/popover.tsx`를 추가하고 `timed-grant-dialog.tsx`, `roots.tsx`, `App.tsx`, `tray.rs`, `remote_approval_assets/{index.html,app.js,app.css}` 및 4개 언어 문구를 동기화했습니다.
+- **2단계 샌드박스 시간 제한 자동 승인에 최대 7일 직접 입력 추가 및 메모리 전용 경계 유지**([#11](https://github.com/hangxianli/ShandianLink/pull/11)): 「직접 입력(시간)」 뒤에 2단계 전용 「직접 입력(일, 1–7일)」을 추가했으며 24시간 초과 시 5초 카운트다운·일수 숫자 재입력 및 설정된 원격 PIN 검증을 필수로 적용합니다. 3단계 전체 허용은 최대 24시간 상한을 유지하고 모든 권한은 계속 메모리 전용(재시작·업데이트·연결 일시 중지·토큰 비활성화 시 즉시 초기화)으로 유지되며, 단조 시계+시스템 시계 이중 만료 검증과 자동 만료 감시기로 절전 연장 및 `00:00:00` 잔류 현상을 방지합니다.
+  - `core/exec_runtime.rs`에서 상한을 `MAX_TIMED_GRANT_SANDBOX_SECS`(7일)와 `MAX_TIMED_GRANT_FULL_SECS`(24시간)로 분리하고 `TimedGrantTier::requires_remote_pin`, 이중 시계 만료 검사 및 비동기 만료 감시기를 추가했으며 데스크톱·웹 다일 카운트다운 표시, `SECURITY.md` 및 4개 언어 `README*.md`를 동기화했습니다.
+- **로그 화면 및 내보내기 대화상자에서 단일 Muse별 필터링·개별 내보내기 및 일치 상태 표시 지원**([#11](https://github.com/hangxianli/ShandianLink/pull/11)): 「로그」 화면 필터 바와 새로 다듬은 「로그 내보내기」 대화상자 모두에서 특정 Muse의 기록만 골라 개별 내보내기할 수 있습니다(현재 선택한 Muse를 자동 인계해 기본 파일명에 반영하고 CSV에 `token_id` 열을 추가했으며, 형식 선택을 JSONL / CSV 카드와 파일명 미리보기로 개선하고 백그라운드 폴링 깜빡임을 제거해 일치 완료 전 내보내기 버튼을 비활성화). 상세 창에서 Muse와 작업 주체를 분리 표시하며 시간 제한 자동 승인 자연 만료도 읽기 쉽게 표시합니다.
+  - `src/pages/logs.tsx`와 `src/components/log-export-dialog.tsx`에서 `buildLogTokenOptions` 및 `token_id`/`token_name` 필터를 공용화하고 `/internal/timed-grant-expired` 요약·승인 분류, 백그라운드 스냅샷 갱신에 따른 재로딩 깜빡임 수정, 디바운스 일치 완료 상태 표시 및 런타임 로그 조합 안내를 추가했습니다.
+
+- **Windows 전체 디스크 권한에서 SMB/UNC 네트워크 공유 폴더 동시 추가 지원**([#11](https://github.com/hangxianli/ShandianLink/pull/11)): 이제 「로컬 디스크 관리」와 SMB 네트워크 공유 중 하나만 택하지 않고, 전체 디스크 모드에서 LAN UNC/매핑 드라이브 공유 폴더를 바로 추가·제거할 수 있습니다(폴더 모드에서 전환 시 기존 네트워크 공유만 이어받으며 과거 로컬 폴더는 재활성화하지 않음). 로컬 디스크의 Everything 고속 인덱싱을 유지하면서 네트워크 폴더의 루트별 오프라인 격리(503)와 명령 실행 차단(403)을 그대로 유지합니다.
+  - `core/access.rs`, `core/access_runtime.rs`, `service.rs`의 `AccessPolicy`에 독립 선택 필드 `network_roots`를 추가해 `ScopeMode::Full`에서만 선택한 로컬 디스크와 병합하고, 예약 디스크 별칭(`drive-*`/`root`/`test-disk`) 및 기존 폴더와의 별칭 충돌을 차단했으며, 혼합 전역 검색에서 네트워크 루트를 항상 독립 온디맨드 스캔으로 분리(Everything 가용 시 로컬 가속 유지, 미탑재 시에도 네트워크 검색 기아 방지)하고 `resolve_scoped_subdir`/`list_authorized_subfolders`의 SMB 검사와 공유 루트(`\\server\share`) 검증을 보강했습니다.
+  - `src/components/file-access-panel.tsx`, `src/lib/agent-setup.ts`, `src/lib/use-bridge.ts`에 디스크 모드용 「네트워크 경로 추가」 UI·즉시 자동 저장·양방향 모드 전환 시 UNC 승계를 반영하고 4개 언어 문구와 `README*.md`를 동기화했습니다.
+
+### 수정 및 개선
+- **원격 승인 콘솔 및 요청 처리 수정**([#11](https://github.com/hangxianli/ShandianLink/pull/11), [@KammyAugust11](https://github.com/KammyAugust11) 기여): 로그아웃 시 세션을 삭제하지 못하면 성공으로 처리하지 않고 실패를 표시합니다. 중지 직후 다시 시작할 때 폴링이 이중으로 동작하던 문제를 수정했고, 첫 로드가 네트워크 실패하면 자동으로 다시 시도합니다. 알림음은 하나의 `AudioContext`를 재사용하고, 매우 큰 폴더 목록은 메모리 사용량을 줄였으며, 너무 긴 상대 경로는 거부합니다.
+  - `remote_approval_api.rs`에서 `Host: [::1]:포트`를 HTTPS로 잘못 판정하던 문제를 수정하면서 IPv6 대괄호·숫자 포트 및 다중 홉 `X-Forwarded-Proto`를 엄격히 검증하고, 로그아웃 실패 시 `save_failed`를 반환하며 세션 쿠키를 지우지 않습니다. `remote_approval_assets/app.js`에는 `save_failed` 4개 언어 문구, 첫 로드의 지수 백오프 및 `502`/`503`/`504`(및 비 JSON 프록시 오류 페이지) 자동 재시도, 로그아웃 중복 클릭 방지를 추가했습니다. `api.rs`는 목록을 열거하면서 선별하고(메모리는 상한 5000개에 비례), 미인증 속도 제한 테이블의 만료 항목 정리와 `16384`개 fail-closed 상한을 적용하며, 원시 읽기 응답에 `X-Content-Type-Options: nosniff`를 추가했습니다. `path_guard.rs`와 `access_runtime.rs`는 32 KiB를 넘는 상대 경로를 정규화·분할 전에 `invalid path`로 거부합니다.
+- **시작 시 만료된 개별 폴더만 격리해 전체 API가 502로 중단되는 문제 완화**([#11](https://github.com/hangxianli/ShandianLink/pull/11)): 저장된 설정에 삭제된 로컬 폴더, 분리된 볼륨, 또는 잘못 입력된 드라이브 루트가 포함되어 있어도 시작 시 해당 항목만 격리하고 나머지 유효한 권한으로 서비스를 계속 제공하며 런타임 로그와 「파일 권한」 페이지에 복구 안내와 원클릭 정리 저장 버튼을 표시합니다. 보호된 민감 경로, 개발 모드 이탈, 구조 오류는 계속 엄격하게 fail-closed로 차단합니다.
+  - `core/access.rs`에 `AccessPolicy::sanitize_loaded`를 추가하고, `core/access_runtime.rs`와 `service.rs`에서 격리 경고를 런타임 로그와 `Snapshot.file_access_warnings`로 노출(경고 존재 시 동일 정책 저장 단락 해제)하며 `file-access-panel.tsx`에 「유효하지 않은 항목 정리 후 저장」 버튼을 추가했습니다.
+- **표시 언어 전환 후 기존 진단 오류 상세 문구가 이전 언어로 남는 문제 수정**: 터널 구성 검증 오류와 파일 권한 격리 경고의 4개 언어 번역 사전 및 양방향 역조회를 보강해 중·영·일·한 전환 시 기존 오류·경고 문구가 즉시 현재 언어로 표시되도록 개선했습니다.
+  - `src/lib/i18n.tsx`에 진단 문구 역조회 맵과 4개 언어 복합 진단 패턴(터널 불가 상세, 권한 복구, 만료 폴더 격리 경고)을 추가하고 `src/lib/messages.ts`에 누락된 `validate_provider` 및 `access.rs` 검증 문구를 보충했습니다.
+- **드라이브 루트 명령 샌드박스 제한의 프로토콜 안내 및 첫 실행 회피 가이드 개선**: 드라이브 및 `/` 루트 직접 실행을 차단하는 샌드박스 보안 경계는 유지하면서 `GET /agent/v1/roots`에 드라이브 루트와 네트워크 루트 목록을 명시하고, 403 오류 문구와 4개 언어 연결 안내에서 바탕화면이나 구체적 하위 폴더 조회 후 재시도하도록 보강했으며, 전체 디스크 모드의 「명령 권한」 카드에 간결한 안내를 추가했습니다.
+  - `core/api.rs`의 `GET /agent/v1/roots`에 하위 호환 필드 `exec_cwd_required_roots`와 `network_roots`를 추가하고, `core/exec_runtime.rs`의 드라이브 루트 403 메시지에 `/agent/v1/locations/desktop` 및 `/agent/v1/list` 안내를 반영했으며 4개 언어 `connectorBrief`와 `src/pages/roots.tsx`를 동기화했습니다.
+
+### 보안
+- **승인 PIN·페어링 코드 확인을 직렬화하고 감사 로그 필드와 시작 시 읽기에 상한 추가**([#11](https://github.com/hangxianli/ShandianLink/pull/11), [@KammyAugust11](https://github.com/KammyAugust11) 기여): PIN과 일회용 페어링 코드 확인은 잠금 확인 → 검증 → 실패 횟수 갱신 전체를 일관된 잠금으로 직렬화하여 병렬 요청으로 실패 횟수 상한을 넘어 추측할 수 없게 되었습니다. 감사 항목은 요청 제어 필드(경로와 엔드포인트 4,096자, 짧은 필드 256자, 런타임 메시지 8,192자)를 디스크 기록과 메모리 캐시 저장 전에 잘라내고, 시작 시 이력 읽기에도 바이트 상한을 두어 거대한 값이나 기존 대형 로그 줄로 기록이 지워지거나 메모리가 부풀지 않도록 했습니다.
+  - `remote_approval.rs`에 `verify_pin_if_configured` / `set_pin` / `clear_pin`을 직렬화하는 `pin_verify` 뮤텍스를 추가하고, `redeem_pairing_code` / `create_pairing_code`도 `pending_pairing -> limits` 일관 잠금 순서로 직렬화했습니다(병렬 오답 PIN·페어링 회귀 테스트 포함). `audit.rs`는 `Audit::record` / `runtime_entry` / `runtime_event`에서 단일 패스로 `...[truncated N chars]` 마커와 함께 자르며 `history_tail` 시작 읽기를 16 MiB로 제한했습니다(단위 테스트 포함).
+
 ## [v0.6.2] - 2026-12-10
 
 ### 추가됨

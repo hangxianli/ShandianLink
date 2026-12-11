@@ -36,6 +36,7 @@ export default function About({
     }
   };
 
+
   const installing = phase === "downloading" || phase === "verifying" || phase === "installing";
   const showUpdatePanel = Boolean(
     (result?.available && result.version)

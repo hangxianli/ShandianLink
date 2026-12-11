@@ -19,6 +19,7 @@ export interface IndexStatus {
 export interface FileAccessPolicy {
   mode: FileAccessMode;
   roots: Record<string, string>;
+  network_roots?: Record<string, string>;
   search: FileGrantScope;
   read: FileGrantScope;
   write: FileGrantScope;
@@ -140,6 +141,12 @@ export interface SessionGrantView {
   expires_at_ms: number;
   expired?: boolean;
 }
+export interface RunningJobView {
+  job_id: string;
+  command: string;
+  workspace_path: string;
+  started_at_ms: number;
+}
 export interface TimedGrantView {
   grant_id: string;
   token_id: string;
@@ -149,6 +156,15 @@ export interface TimedGrantView {
   created_at: string;
   expires_at_ms: number;
   granted_by: string;
+  running_jobs: number;
+  running_preview?: string | null;
+  running_job_items?: RunningJobView[];
+  active_sessions: number;
+}
+export interface RevokeTimedOutcome {
+  revoked_grants: number;
+  aborted_jobs: number;
+  cleared_sessions: number;
 }
 export interface RecentExecView {
   job_id: string;
@@ -206,6 +222,7 @@ export interface TailscalePreflight {
 }
 export interface Snapshot {
   run_id: string; profile: "development" | "production"; initialized: boolean; fresh_setup: boolean; setup_error: string | null;
+  file_access_warnings?: string[];
   file_token_version: string | null;
   file_access: FileAccessPolicy | null;
   ntfs_search_service: boolean | null;
