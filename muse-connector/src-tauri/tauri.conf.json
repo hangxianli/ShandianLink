@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "ShandianLink",
   "mainBinaryName": "shandianlink",
-  "version": "0.6.2",
+  "version": "0.6.4",
   "identifier": "com.shandianyun.link",
   "build": {
     "beforeDevCommand": "pnpm dev",
